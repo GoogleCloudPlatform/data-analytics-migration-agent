@@ -1,0 +1,20 @@
+{
+  "name": "data-analytics-migration-agent",
+  "interface": {
+    "displayName": "BigQuery Agentic Migrations"
+  },
+  "plugins": [
+    {
+      "name": "data-analytics-migration-agent",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Data Warehousing & Data Lakes"
+    }
+  ]
+}

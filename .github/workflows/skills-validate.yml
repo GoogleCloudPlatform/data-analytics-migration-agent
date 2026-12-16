@@ -1,0 +1,92 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Validate Skills
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  skills-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Detect skill changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            diff_out="$(git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA" -- skills/ .github/skills-validate-requirements.txt .github/workflows/skills-validate.yml)"
+          elif [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            diff_out="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" -- skills/ .github/skills-validate-requirements.txt .github/workflows/skills-validate.yml)"
+          fi
+          if [ -n "$diff_out" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No skill changes detected; skipping skills-ref validation."
+          fi
+
+      - name: Set up Python
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.11"
+
+      - name: Install skills-ref
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          pip install --require-hashes -r .github/skills-validate-requirements.txt
+          pip install --no-deps --no-build-isolation "git+https://github.com/agentskills/agentskills.git@83021e2be457a9b6679148719c1f6074f0ad975e#subdirectory=skills-ref"
+
+      - name: Validate Skills
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          shopt -s nullglob
+          skill_dirs=(skills/*/)
+          if [ "${#skill_dirs[@]}" -eq 0 ]; then
+            echo "No skill directories found under skills/"
+            exit 1
+          fi
+          failed=0
+          for skill_dir in "${skill_dirs[@]}"; do
+            echo "Validating $skill_dir..."
+            if ! skills-ref validate "$skill_dir"; then
+              echo "Validation failed for $skill_dir"
+              failed=1
+            fi
+          done
+          exit "$failed"

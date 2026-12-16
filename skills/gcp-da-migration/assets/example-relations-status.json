@@ -1,0 +1,26 @@
+[
+  {
+    "relation": {
+      "region" : "my-region",
+      "metastore" : "00000000-0000-0000-0000-000000000000",
+      "catalog" : "catalog1",
+      "schema" : "schema1",
+      "name" : "table1"
+    },
+    "status" : {
+       "migrationStatus" : "MIGRATED"
+    }
+  },
+  {
+    "relation": {
+      "region" : "my-region",
+      "metastore" : "00000000-0000-0000-0000-000000000000",
+      "catalog" : "catalog1",
+      "schema" : "schema1",
+      "name" : "table2"
+    },
+    "status" : {
+       "migrationStatus" : "NOT_STARTED"
+    }
+  }
+]

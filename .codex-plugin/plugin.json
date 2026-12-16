@@ -1,0 +1,12 @@
+{
+  "name": "data-analytics-migration-agent",
+  "version": "0.1.0",
+  "description": "DA Agentic Migrations: skills that migrate Databricks workloads to Google Cloud, with their tools.",
+  "interface": {
+    "displayName": "BigQuery Agentic Migrations",
+    "shortDescription": "Migrate Databricks workloads to Google Cloud",
+    "category": "Data Warehousing & Data Lakes",
+    "websiteURL": "https://cloud.google.com/bigquery/docs/migration-intro"
+  },
+  "hooks": "./.codex-plugin/hooks.json"
+}

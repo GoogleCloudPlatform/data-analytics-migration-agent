@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Template configuration for python_datagen synthetic test data generation.
+# Define database target destinations and table schemas.
+
+# The loader checks `destinations` against the development environment passed
+# with --environment (development: true in source/environments.yaml) and
+# refuses anything else:
+# - the Databricks `catalog` must end with that environment's
+#   validationCatalogSuffix;
+# - the BigQuery `project` must be the development GCP environment's `project`
+#   (or `bqms.project`) in gcp/environments.yaml.
+destinations:
+  databricks:
+    catalog: "bronze_test"  # ends with validationCatalogSuffix "_test"
+    schema: "raw_data"
+  bigquery:
+    project: "my-gcp-dev-project"
+    dataset: "raw_data"
+
+output:
+  format: parquet
+  dir: ./output/test_data
+
+tables:
+- name: "departments"
+  rows: 10
+  seed: 42
+  columns:
+  - name: "department_id"
+    type: "integer"
+    primary_key: true
+    generator: "range"
+    min: 1
+    max: 10
+  - name: "department_name"
+    type: "string"
+    generator: "enum"
+    values: ["Engineering", "Sales", "Marketing", "Finance", "HR"]
+
+- name: "employees"
+  # Optional per-engine overrides when not resolved automatically from <project>/mappings/:
+  # sourceName: "raw_data.employees"
+  # targetName: "raw_data.dim_employees"
+  rows: 100
+  seed: 123
+  columns:
+  - name: "employee_id"
+    type: "bigint"
+    primary_key: true
+    generator: "range"
+    min: 1000
+    max: 9999
+  - name: "department_id"
+    type: "integer"
+    generator: "foreign_key"
+    references: "departments.department_id"
+  - name: "full_name"
+    type: "string"
+    generator: "random_string"
+    min_length: 5
+    max_length: 20
+  - name: "email"
+    type: "string"
+    generator: "email"
+  - name: "salary"
+    type: "decimal(10, 2)"
+    generator: "range"
+    min: "30000.00"
+    max: "150000.00"
+  - name: "country_code"
+    type: "string"
+    generator: "dictionary"
+    file_path: "dicts/countries.json"
+  - name: "created_at"
+    type: "timestamp"
+    generator: "range"
+    min: 1704067200
+    max: 1735689600

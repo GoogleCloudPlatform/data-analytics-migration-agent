@@ -1,0 +1,58 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: 💬 Question
+description: Questions on how Data Cloud Agentic Migrations skills or packages work?
+title: "<brief summary of the question>"
+labels: ["type: question"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reaching out! 🙏 Please provide sanitized details about your question.
+
+        **Sensitive data notice:** Do not paste private database schemas, credentials, access tokens, proprietary code, or migration logs into public GitHub Issues. For questions requiring private diagnostic artifacts or enterprise support, review `SUPPORT.md` and open a private [Google Cloud Support](https://cloud.google.com/support/) case.
+
+  - id: preamble
+    type: checkboxes
+    attributes:
+      label: Prerequisites
+      description: |
+        Please confirm the following before posting your question:
+      options:
+        - label: "I have searched the [existing issues](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/issues)"
+          required: true
+        - label: "I have confirmed this question contains no private schemas, credentials, or migration logs (see SUPPORT.md and https://cloud.google.com/support/)"
+          required: true
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: "What is your question? Include which skill or package (`gcp-spark-utils`, `gcp-dama-tools`, `dbx-dumper`) and coding agent (Claude Code, Cursor, Antigravity, or Codex) you are using."
+    validations:
+      required: true
+
+  - type: textarea
+    id: code
+    attributes:
+      label: Sanitized Example (Optional)
+      description: "Please paste any sanitized, non-proprietary example snippet relevant to your question (or link to a public repository). Never include private schemas or credentials."
+
+  - type: textarea
+    id: additional-details
+    attributes:
+      label: Additional Details
+      description: "Any other sanitized information that would help answer your question (related issues, PRs, or public documentation links)."

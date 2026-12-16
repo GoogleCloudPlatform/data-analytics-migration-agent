@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Python Packages CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/**"
+      - ".github/workflows/packages-ci.yml"
+  pull_request:
+    paths:
+      - "packages/**"
+      - ".github/workflows/packages-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: "Build and verify (${{ matrix.pkg_name }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg_dir: gcp_utils
+            pkg_name: gcp-spark-utils
+            import_name: gcp_utils
+            cli_cmd: "gcp-utils --help"
+          - pkg_dir: gcp_dama_tools
+            pkg_name: gcp-dama-tools
+            import_name: gcp_dama_tools
+            cli_cmd: "gcp-dama-tablemap --help"
+          - pkg_dir: dbx_dumper
+            pkg_name: dbx-dumper
+            import_name: dbx_dumper
+            cli_cmd: "dbx-dump --help"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Build and validate distributions
+        env:
+          PKG_DIR: ${{ matrix.pkg_dir }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          uv build --out-dir dist "packages/${PKG_DIR}"
+          shopt -s nullglob
+          dists=(dist/*.whl dist/*.tar.gz)
+          test "${#dists[@]}" -eq 2
+          uv tool run twine check --strict "${dists[@]}"
+
+      - name: Smoke-test wheel install, import, and CLI
+        env:
+          IMPORT_NAME: ${{ matrix.import_name }}
+          CLI_CMD: ${{ matrix.cli_cmd }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          whls=(dist/*.whl)
+          test "${#whls[@]}" -eq 1
+          rm -rf /tmp/smoke-venv
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python "${whls[0]}"
+          /tmp/smoke-venv/bin/python -c "import importlib, os; importlib.import_module(os.environ['IMPORT_NAME'])"
+          read -r -a cli_args <<< "${CLI_CMD}"
+          "/tmp/smoke-venv/bin/${cli_args[0]}" "${cli_args[@]:1}" >/dev/null

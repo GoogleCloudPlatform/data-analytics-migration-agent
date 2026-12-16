@@ -1,0 +1,64 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Example migration environments configuration.
+#
+# Location: `source/environments.yaml` (source systems) and
+# `gcp/environments.yaml` (GCP target). See `references/environments.md` for the
+# schema.
+#
+# String values may reference variables with `${NAME}` or `${NAME:-default}`.
+# Variables are resolved from the process environment, then `.env.local`
+# (personal, not committed) and `.env` (shared defaults) in the migration
+# project root.
+#
+# --- source/environments.yaml ---
+dev-my-user:
+  dataset: ""
+  development: true
+  systems:
+  - technology: databricks
+    accountId: "00000000-0000-0000-0000-000000000000"
+    profile: dev-my-user
+    validationCatalogSuffix: "${VALIDATION_CATALOG_SUFFIX:-_test}"
+qa-03:
+  dataset: test
+  systems:
+  - technology: databricks
+    accountId: "00000000-0000-0000-0000-000000000000"
+prod:
+  dataset: production
+  reference: true
+  systems:
+  - technology: databricks
+    accountId: "00000000-0000-0000-0000-000000000000"
+  - technology: snowflake
+    accountId: "myorg-myaccount"
+
+# --- gcp/environments.yaml (no `systems` field) ---
+# dev-my-user:
+#   dataset: ""
+#   development: true
+#   project: ${AM_DEV_PROJECT:-my-team-project}
+#   bqms:
+#     project: ${AM_DEV_PROJECT:-my-team-project}
+#     location: ${AM_BQMS_LOCATION:-us}
+#     gcsBasePath: ${AM_BQMS_GCS_BASE_PATH:-gs://my-team-bucket/am}
+# qa-03:
+#   dataset: test
+#   project: my-team-qa-project
+# prod:
+#   dataset: production
+#   reference: true
+#   project: my-team-prod-project

@@ -1,0 +1,282 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release Python Package to PyPI
+
+on:
+  push:
+    tags:
+      - "gcp-spark-utils-v*"
+      - "gcp-dama-tools-v*"
+      - "dbx-dumper-v*"
+
+permissions: {}
+
+concurrency:
+  group: release-pypi-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: "Build distributions"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      pkg_name: ${{ steps.pkg.outputs.pkg_name }}
+      pkg_norm: ${{ steps.pkg.outputs.pkg_norm }}
+      pkg_ver: ${{ steps.pkg.outputs.pkg_ver }}
+      import_name: ${{ steps.pkg.outputs.import_name }}
+      cli_cmd: ${{ steps.pkg.outputs.cli_cmd }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Resolve package from release tag
+        id: pkg
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "${TAG_NAME}" in
+            gcp-spark-utils-v*)
+              PKG_NAME="gcp-spark-utils"
+              PKG_NORM="gcp_spark_utils"
+              PKG_DIR="gcp_utils"
+              PKG_VER="${TAG_NAME#gcp-spark-utils-v}"
+              IMPORT_NAME="gcp_utils"
+              CLI_CMD="gcp-utils --help"
+              ;;
+            gcp-dama-tools-v*)
+              PKG_NAME="gcp-dama-tools"
+              PKG_NORM="gcp_dama_tools"
+              PKG_DIR="gcp_dama_tools"
+              PKG_VER="${TAG_NAME#gcp-dama-tools-v}"
+              IMPORT_NAME="gcp_dama_tools"
+              CLI_CMD="gcp-dama-tablemap --help"
+              ;;
+            dbx-dumper-v*)
+              PKG_NAME="dbx-dumper"
+              PKG_NORM="dbx_dumper"
+              PKG_DIR="dbx_dumper"
+              PKG_VER="${TAG_NAME#dbx-dumper-v}"
+              IMPORT_NAME="dbx_dumper"
+              CLI_CMD="dbx-dump --help"
+              ;;
+            *)
+              echo "Unsupported release tag: ${TAG_NAME}" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "${PKG_VER}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid SemVer in tag ${TAG_NAME}: ${PKG_VER}" >&2
+            exit 1
+          fi
+          {
+            echo "pkg_name=${PKG_NAME}"
+            echo "pkg_norm=${PKG_NORM}"
+            echo "pkg_dir=${PKG_DIR}"
+            echo "pkg_ver=${PKG_VER}"
+            echo "import_name=${IMPORT_NAME}"
+            echo "cli_cmd=${CLI_CMD}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Build and verify tag-version parity
+        env:
+          PKG_DIR: ${{ steps.pkg.outputs.pkg_dir }}
+          PKG_NORM: ${{ steps.pkg.outputs.pkg_norm }}
+          PKG_VER: ${{ steps.pkg.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          uv build --out-dir dist "packages/${PKG_DIR}"
+          expected_whl="dist/${PKG_NORM}-${PKG_VER}-py3-none-any.whl"
+          expected_sdist="dist/${PKG_NORM}-${PKG_VER}.tar.gz"
+          test -f "${expected_whl}"
+          test -f "${expected_sdist}"
+          shopt -s nullglob
+          dists=(dist/*.whl dist/*.tar.gz)
+          test "${#dists[@]}" -eq 2
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ steps.pkg.outputs.pkg_name }}-${{ steps.pkg.outputs.pkg_ver }}
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  verify:
+    name: "Verify distributions"
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ needs.build.outputs.pkg_name }}-${{ needs.build.outputs.pkg_ver }}
+          path: dist
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Run twine check and isolated wheel smoke test
+        env:
+          PKG_NORM: ${{ needs.build.outputs.pkg_norm }}
+          PKG_VER: ${{ needs.build.outputs.pkg_ver }}
+          IMPORT_NAME: ${{ needs.build.outputs.import_name }}
+          CLI_CMD: ${{ needs.build.outputs.cli_cmd }}
+        run: |
+          set -euo pipefail
+          expected_whl="dist/${PKG_NORM}-${PKG_VER}-py3-none-any.whl"
+          expected_sdist="dist/${PKG_NORM}-${PKG_VER}.tar.gz"
+          test -f "${expected_whl}"
+          test -f "${expected_sdist}"
+          shopt -s nullglob
+          dists=(dist/*.whl dist/*.tar.gz)
+          test "${#dists[@]}" -eq 2
+          uv tool run twine==7.0.0 check --strict "${dists[@]}"
+          rm -rf /tmp/smoke-venv
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python "${expected_whl}"
+          /tmp/smoke-venv/bin/python -c "import importlib, os; importlib.import_module(os.environ['IMPORT_NAME'])"
+          read -r -a cli_args <<< "${CLI_CMD}"
+          "/tmp/smoke-venv/bin/${cli_args[0]}" "${cli_args[@]:1}" >/dev/null
+
+  publish-pypi:
+    name: "Publish to PyPI (OSS Exit Gate)"
+    needs: [build, verify]
+    if: github.repository == 'GoogleCloudPlatform/data-analytics-migration-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - name: Download validated distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ needs.build.outputs.pkg_name }}-${{ needs.build.outputs.pkg_ver }}
+          path: dist
+
+      - name: Verify downloaded distributions
+        env:
+          PKG_NORM: ${{ needs.build.outputs.pkg_norm }}
+          PKG_VER: ${{ needs.build.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          test -f "dist/${PKG_NORM}-${PKG_VER}-py3-none-any.whl"
+          test -f "dist/${PKG_NORM}-${PKG_VER}.tar.gz"
+          shopt -s nullglob
+          dists=(dist/*.whl dist/*.tar.gz)
+          test "${#dists[@]}" -eq 2
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Delete previous staging attempt for this exact package and version
+        env:
+          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
+          PKG_VER: ${{ needs.build.outputs.pkg_ver }}
+        run: |
+          set -euo pipefail
+          if gcloud artifacts versions describe "${PKG_VER}" \
+            --package="${PKG_NAME}" \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="dama-agent--pypi" >/dev/null 2>&1; then
+            gcloud artifacts versions delete "${PKG_VER}" \
+              --package="${PKG_NAME}" \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="dama-agent--pypi" \
+              --quiet
+          fi
+
+      - name: Stage distributions to Google OSS Exit Gate
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dists=(dist/*.whl dist/*.tar.gz)
+          test "${#dists[@]}" -eq 2
+          token="$(gcloud auth print-access-token)"
+          test -n "${token}"
+          echo "::add-mask::${token}"
+          UV_PUBLISH_USERNAME="oauth2accesstoken" \
+          UV_PUBLISH_PASSWORD="${token}" \
+          uv publish \
+            --publish-url "https://us-python.pkg.dev/oss-exit-gate-prod/dama-agent--pypi" \
+            "${dists[@]}"
+
+      - name: Upload package-specific Exit Gate manifest
+        env:
+          PKG_NAME: ${{ needs.build.outputs.pkg_name }}
+          PKG_VER: ${{ needs.build.outputs.pkg_ver }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+
+          manifest = {
+              "publish_all": False,
+              "publishing_groups": [
+                  {
+                      "packages": [
+                          {
+                              "name": os.environ["PKG_NAME"],
+                              "version": os.environ["PKG_VER"],
+                          }
+                      ]
+                  }
+              ],
+          }
+          with open("/tmp/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          manifest_uri="gs://oss-exit-gate-prod-projects-bucket/dama-agent/pypi/manifests/manifest-${PKG_NAME}-${PKG_VER}-${RUN_ID}-${RUN_ATTEMPT}.json"
+          gcloud storage cp /tmp/manifest.json "${manifest_uri}"
+          {
+            echo "Staged \`${PKG_NAME}==${PKG_VER}\` for Google OSS Exit Gate (PyPI)."
+            echo "Manifest: \`${manifest_uri}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<!--
+ Copyright 2026 Google LLC
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>__TITLE__</title>
+<style>
+  body { margin: 0; font: 13px sans-serif; color: #202124; display: flex;
+    flex-direction: column; height: 100vh; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    padding: 8px 12px; border-bottom: 1px solid #dadce0; background: #f8f9fa; }
+  header h1 { font-size: 16px; margin: 0; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #canvas { flex: 1; overflow: hidden; cursor: grab; }
+  #svg { width: 100%; height: 100%; touch-action: none; outline: none; }
+  #side { width: 340px; overflow: auto; padding: 8px 12px;
+    border-left: 1px solid #dadce0; }
+  #side h2 { font-size: 14px; margin: 4px 0; word-break: break-all; }
+  #side .key { color: #5f6368; word-break: break-all; }
+  #side li { cursor: pointer; }
+  #side li.route { cursor: default; margin-bottom: 4px; }
+  #stats { color: #5f6368; }
+  .node rect { stroke: #80868b; stroke-width: 1; rx: 4; }
+  .node text { font-size: 12px; pointer-events: none; }
+  .node { cursor: pointer; }
+  .node.outside rect { stroke-dasharray: 4 3; fill-opacity: 0.5; }
+  .lane rect { fill: #f8f9fa; stroke: #dadce0; }
+  .lane text, .heading { font-size: 12px; fill: #5f6368; }
+  .edge { fill: none; stroke: #9aa0a6; stroke-width: 1.2; cursor: pointer; }
+  .edge.runtime { stroke-dasharray: 4 3; }
+  .edge.unreferenced { stroke-dasharray: 2 3; stroke: #bdc1c6; }
+  .dim { opacity: 0.15; }
+  .node.hit rect { stroke: #d93025; stroke-width: 2.5; }
+  .edge.hit { stroke: #d93025; stroke-width: 2.5; }
+  .edge.up { stroke: #1a73e8; stroke-width: 2.5; }
+  .edge.down { stroke: #e8710a; stroke-width: 2.5; }
+  .badge { background: #fce8e6; border-radius: 3px; padding: 0 4px;
+    font-size: 11px; }
+  .legend span { display: inline-block; padding: 1px 6px; margin-right: 4px;
+    border: 1px solid #80868b; border-radius: 3px; }
+  .legend span.up { border: 2px solid #1a73e8; }
+  .legend span.down { border: 2px solid #e8710a; }
+  .legend span.unreferenced { border-style: dotted; color: #5f6368; }
+  .legend span.runtime { border-style: dashed; color: #5f6368; }
+  .legend span.outside { border-style: dashed; opacity: 0.6; color: #5f6368; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <button id="home" type="button">Overview</button>
+  <label>View <select id="view"></select></label>
+  <label>Highlight <select id="reach">
+    <option value="direct">direct links</option>
+    <option value="chain">whole chain</option>
+  </select></label>
+  <label><input type="checkbox" id="lanes" checked> Workspace lanes</label>
+  <button id="fit" type="button">Fit view</button>
+  <input id="search" type="search" size="30"
+      placeholder="Search table, alias, notebook, job">
+  <span id="stats"></span>
+  <span class="legend" id="legend"></span>
+</header>
+<main>
+  <div id="canvas"><svg id="svg" tabindex="0"></svg></div>
+  <aside id="side"><p>Click a table or a link.</p></aside>
+</main>
+<script id="payload" type="application/json">__PAYLOAD__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("payload").textContent);
+const ROLES = {
+  external_source: ["External source", "#fde7c8"],
+  entry: ["Entry (bronze)", "#e3d5f7"],
+  intermediate: ["Intermediate (silver)", "#d4e6fb"],
+  terminal: ["Terminal (gold)", "#d3f0d9"],
+  isolated: ["Isolated", "#eceff1"],
+  unknown: ["Unknown", "#eceff1"],
+  group: ["Migration group", "#d4e6fb"],
+};
+const W = 230;
+const H = 26;
+const GX = 110;
+const GY = 44;
+const PAD = 30;
+const HEAD = 24;
+const LANE_HEAD = 20;
+const SWEEPS = 4;
+const byIdOf = id => document.getElementById(id);
+const svg = byIdOf("svg");
+const side = byIdOf("side");
+const select = byIdOf("view");
+const reach = byIdOf("reach");
+const lanesBox = byIdOf("lanes");
+const search = byIdOf("search");
+const stats = byIdOf("stats");
+const viewsById = new Map(DATA.views.map(v => [v.id, v]));
+let view = null;
+let byId = {};
+let picked = null;
+let world = null;
+let layoutSize = {width: 0, height: 0};
+let pan = {x: 0, y: 0, k: 1};
+let drag = null;
+let dragged = false;
+let hashTimer = null;
+
+function el(tag, attrs, parent, text) {
+  const node = document.createElementNS(svg.namespaceURI, tag);
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  if (parent) parent.appendChild(node);
+  return node;
+}
+function html(tag, parent, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  parent.appendChild(node);
+  return node;
+}
+
+// Places the tables in (lane, column) cells and orders each cell by the mean
+// height of their neighbours. Returns the lane boxes and the drawing size.
+function layout(nodes, edges) {
+  const lanes = lanesBox.checked && view.lanes.length ? view.lanes : [null];
+  const ncols = Math.max(0, ...nodes.map(n => n.column)) + 1;
+  const cells = lanes.map(() => Array.from({length: ncols}, () => []));
+  for (const n of nodes) {
+    cells[Math.max(0, lanes.indexOf(n.lane))][n.column].push(n);
+  }
+  const up = {};
+  const down = {};
+  for (const n of nodes) { up[n.id] = []; down[n.id] = []; }
+  for (const e of edges) { down[e.src].push(e.dst); up[e.dst].push(e.src); }
+  const tops = [];
+  const boxes = [];
+  let y = PAD + HEAD;
+  lanes.forEach((lane, i) => {
+    const rows = Math.max(1, ...cells[i].map(cell => cell.length));
+    const head = lane === null ? 0 : LANE_HEAD;
+    tops.push(y + head);
+    boxes.push({lane, y, h: head + rows * GY});
+    y += head + rows * GY + (lane === null ? 0 : GY / 2);
+  });
+  const put = (cell, i) => cell.forEach((n, r) => {
+    n.row = r;
+    n.y = tops[i] + r * GY;
+  });
+  cells.forEach((laneCells, i) => laneCells.forEach(cell => put(cell, i)));
+  const mean = (ids, fallback) => ids.length ?
+      ids.reduce((s, id) => s + byId[id].y, 0) / ids.length : fallback;
+  for (let sweep = 0; sweep < SWEEPS; sweep++) {
+    const forward = sweep % 2 === 0;
+    for (let k = 0; k < ncols; k++) {
+      const c = forward ? k : ncols - 1 - k;
+      cells.forEach((laneCells, i) => {
+        const cell = laneCells[c];
+        for (const n of cell) n.bary = mean(forward ? up[n.id] : down[n.id], n.y);
+        cell.sort((a, b) => a.bary - b.bary || a.label.localeCompare(b.label));
+        put(cell, i);
+      });
+    }
+  }
+  for (const n of nodes) n.x = PAD + n.column * (W + GX);
+  return {boxes, width: 2 * PAD + ncols * (W + GX), height: y + PAD};
+}
+
+// The SVG path of a link: a curve between adjacent columns, a route along the
+// gap between rows for longer links, and a loop to the right inside a column.
+// `offset` (-1, 0, +1) separates the two curves of a 2-cycle so both stay clickable.
+function route(a, b, offset = 0) {
+  const ay = a.y + H / 2;
+  const by = b.y + H / 2;
+  if (a.column === b.column) {
+    const x = a.x + W;
+    const baseBend = Math.min(30 + Math.abs(a.row - b.row) * 4, 120);
+    const bend = x + baseBend + (offset > 0 ? 14 : 0);
+    const oy = offset * 4;
+    return `M${x},${ay + oy} C${bend},${ay + oy} ${bend},${by + oy} ${x},${by + oy}`;
+  }
+  const forward = a.column < b.column;
+  const x1 = forward ? a.x + W : a.x;
+  const x2 = forward ? b.x : b.x + W;
+  const dx = forward ? GX / 2 : -GX / 2;
+  const oy = offset * 5;
+  if (Math.abs(a.column - b.column) === 1) {
+    return `M${x1},${ay + oy} C${x1 + dx},${ay + oy} ${x2 - dx},${by + oy} ${x2},${by + oy}`;
+  }
+  const lane = by - GY / 2 + oy;
+  return `M${x1},${ay + oy} C${x1 + dx},${ay + oy} ${x1 + dx},${lane} ${x1 + 2 * dx},` +
+      `${lane} L${x2 - 2 * dx},${lane} C${x2 - dx},${lane} ${x2 - dx},${by + oy} ` +
+      `${x2},${by + oy}`;
+}
+
+function draw() {
+  svg.textContent = "";
+  byId = {};
+  for (const n of view.nodes) byId[n.id] = n;
+  const {boxes, width, height} = layout(view.nodes, view.edges);
+  layoutSize = {width, height};
+  const defs = el("defs", {}, svg);
+  const marker = el("marker", {id: "arrow", viewBox: "0 0 10 10", refX: 10,
+      refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto"}, defs);
+  el("path", {d: "M0,0 L10,5 L0,10 z", fill: "#5f6368"}, marker);
+  world = el("g", {}, svg);
+  for (const box of boxes.filter(b => b.lane !== null)) {
+    const g = el("g", {class: "lane"}, world);
+    el("rect", {x: PAD / 2, y: box.y, width: width - PAD, height: box.h}, g);
+    el("text", {x: PAD / 2 + 6, y: box.y + 14}, g, box.lane);
+  }
+  view.headings.forEach((text, c) => el("text",
+      {class: "heading", x: PAD + c * (W + GX), y: PAD + 12}, world, text));
+  const edgeLayer = el("g", {}, world);
+  const nodeLayer = el("g", {}, world);
+  const edgeSet = new Set(view.edges.map(e => `${e.src}\0${e.dst}`));
+  for (const e of view.edges) {
+    const offset = edgeSet.has(`${e.dst}\0${e.src}`) ?
+        (e.src < e.dst ? -1 : 1) : 0;
+    const cls = "edge" + (e.runtime_only ? " runtime" :
+        (!e.referenced ? " unreferenced" : ""));
+    e.path = el("path", {d: route(byId[e.src], byId[e.dst], offset),
+        class: cls, "marker-end": "url(#arrow)"}, edgeLayer);
+    e.path.addEventListener("click", ev => {
+      ev.stopPropagation();
+      if (!dragged) pickEdge(e);
+    });
+  }
+  for (const n of view.nodes) {
+    n.g = el("g", {class: "node" + (n.outside ? " outside" : ""),
+        transform: `translate(${n.x},${n.y})`}, nodeLayer);
+    el("rect", {width: W, height: H, fill: (ROLES[n.role] || ROLES.unknown)[1]},
+        n.g);
+    el("text", {x: 6, y: H / 2 + 4}, n.g, n.label.length > 34 ?
+        "…" + n.label.slice(-33) : n.label);
+    el("title", {}, n.g, n.key);
+    n.g.addEventListener("click", ev => {
+      ev.stopPropagation();
+      if (!dragged) pickNode(n);
+    });
+    if (n.role === "group") n.g.addEventListener("dblclick", () => show(n.id));
+  }
+  pan = {x: 0, y: 0, k: 1};
+  applyPan();
+}
+
+function applyPan() {
+  world.setAttribute("transform",
+      `translate(${pan.x},${pan.y}) scale(${pan.k})`);
+}
+
+function fitView() {
+  const box = svg.getBoundingClientRect ? svg.getBoundingClientRect() : null;
+  if (box && box.width > 0 && box.height > 0 &&
+      layoutSize.width > 0 && layoutSize.height > 0) {
+    const k = Math.min(
+        1, box.width / layoutSize.width, box.height / layoutSize.height);
+    pan = {x: 0, y: 0, k: Math.max(0.05, k)};
+  } else {
+    pan = {x: 0, y: 0, k: 1};
+  }
+  applyPan();
+}
+
+// Marks the tables in `ids` and gives each link in `classes` its class.
+function highlight(ids, classes) {
+  for (const n of view.nodes) {
+    n.g.classList.toggle("dim", !ids.has(n.id));
+    n.g.classList.remove("hit");
+  }
+  for (const e of view.edges) {
+    e.path.classList.remove("hit", "up", "down");
+    e.path.classList.toggle("dim", !classes.has(e));
+    if (classes.has(e)) e.path.classList.add(classes.get(e));
+  }
+}
+
+function clearPick() {
+  picked = null;
+  for (const n of view.nodes) n.g.classList.remove("dim", "hit");
+  for (const e of view.edges) e.path.classList.remove("dim", "hit", "up", "down");
+  side.textContent = "";
+  html("p", side, view.nodes.length ? "Click a table or a link." :
+      "No migration group is large enough for a view.");
+}
+
+function tableList(title, ids) {
+  html("h3", side, `${title} (${ids.length})`);
+  const list = html("ul", side);
+  for (const id of ids) {
+    const item = html("li", list, byId[id].label);
+    item.title = byId[id].key;
+    item.addEventListener("click", () => pickNode(byId[id]));
+  }
+}
+
+// The tables and links up to `steps` links from `id`, going from the `from`
+// end of each link to its `to` end. Outside tables are reached, not expanded
+// through, so unreferenced detours do not loop back into the group.
+function walk(id, from, to, steps) {
+  const seen = new Set([id]);
+  const links = new Set();
+  let front = [id];
+  for (let s = 0; s < steps && front.length; s++) {
+    const current = new Set(front);
+    front = [];
+    for (const e of view.edges) {
+      if (!current.has(e[from])) continue;
+      links.add(e);
+      if (!seen.has(e[to])) {
+        seen.add(e[to]);
+        if (!byId[e[to]].outside) front.push(e[to]);
+      }
+    }
+  }
+  return {seen, links};
+}
+
+function pickNode(n) {
+  picked = n;
+  const steps = reach.value === "chain" ? Infinity : 1;
+  const up = walk(n.id, "dst", "src", steps);
+  const down = walk(n.id, "src", "dst", steps);
+  const classes = new Map([...up.links].map(e => [e, "up"]));
+  for (const e of down.links) classes.set(e, "down");
+  highlight(new Set([...up.seen, ...down.seen]), classes);
+  n.g.classList.add("hit");
+  side.textContent = "";
+  html("h2", side, n.label);
+  html("div", side, n.key, "key");
+  if (n.role === "group") {
+    html("button", side, "Open this group →")
+        .addEventListener("click", () => show(n.id));
+  }
+  html("p", side, "Role: " + (ROLES[n.role] || ROLES.unknown)[0] +
+      (n.level === null ? "" : `, dependency level ${n.level}`));
+  if (n.outside) {
+    const feedsSource = view.edges.some(e => e.referenced && e.src === n.id);
+    html("p", side, feedsSource ?
+        "Outside this group: a source of the group is built from it." :
+        "Outside this group: linked only through code that no job, " +
+            "pipeline or saved query runs.");
+  }
+  if (n.aliases.length) html("p", side, "Also known as: " + n.aliases.join(", "));
+  html("p", side, "Workspaces: " + (n.ws.length ? n.ws.join(", ") : "none known"));
+  tableList("Upstream", view.edges.filter(e => e.dst === n.id).map(e => e.src));
+  tableList("Downstream", view.edges.filter(e => e.src === n.id).map(e => e.dst));
+}
+
+function pickEdge(e) {
+  picked = null;
+  highlight(new Set([e.src, e.dst]), new Map([[e, "hit"]]));
+  byId[e.src].g.classList.add("hit");
+  byId[e.dst].g.classList.add("hit");
+  side.textContent = "";
+  html("h2", side, `${byId[e.src].label} → ${byId[e.dst].label}`);
+  html("div", side, `${byId[e.src].key} → ${byId[e.dst].key}`, "key");
+  if (byId[e.dst].role === "group") {
+    html("p", side, "The group reads this source.");
+    return;
+  }
+  if (e.runtime_only) html("p", side, "Seen at runtime only.");
+  else if (!e.referenced) {
+    html("p", side, "Not run by a job, pipeline or saved query.");
+  }
+  html("h3", side, `Distinct routes (${e.via_total})`);
+  const list = html("ul", side);
+  for (const v of e.via) {
+    const item = html("li", list, undefined, "route");
+    html("div", item, `Workspace ${v.workspace || "unknown"}` +
+        (v.entry ? `, started by ${v.entry}` : ""));
+    html("div", item, v.job ? `Job ${v.job}` + (v.task ? `, task ${v.task}` : "") :
+        "No job");
+    html("div", item, `Notebook ${v.notebook}`, "key");
+    if (v.runtime) html("span", item, "seen at runtime", "badge");
+  }
+  if (e.via_total > e.via.length) {
+    html("p", side, `… and ${e.via_total - e.via.length} more`);
+  }
+}
+
+function viewHasMatch(v, has) {
+  if (!v) return false;
+  if (v.nodes.some(n => [n.label, n.key, ...n.aliases].some(has))) return true;
+  return v.edges.some(e => e.via.some(r => has(r.notebook) || has(r.job)));
+}
+
+// Marks the tables whose label, key or alias, or the notebook or job of one of
+// whose links (of the embedded routes), contains the search text. On the
+// overview, also marks groups whose own view has a matching table or route.
+function runSearch() {
+  const query = search.value.trim().toLowerCase();
+  if (!query) {
+    clearPick();
+    scheduleHash();
+    return;
+  }
+  picked = null;
+  const has = text => text != null && text.toLowerCase().includes(query);
+  const ids = new Set();
+  for (const n of view.nodes) {
+    if (n.role === "group") {
+      if (has(n.label) || viewHasMatch(viewsById.get(n.id), has)) ids.add(n.id);
+    } else if ([n.label, n.key, ...n.aliases].some(has)) {
+      ids.add(n.id);
+    }
+  }
+  const classes = new Map();
+  for (const e of view.edges) {
+    if (!e.via.some(v => has(v.notebook) || has(v.job))) continue;
+    classes.set(e, "hit");
+    ids.add(e.src);
+    ids.add(e.dst);
+  }
+  highlight(ids, classes);
+  for (const id of ids) byId[id].g.classList.add("hit");
+  side.textContent = "";
+  tableList(`Matches for "${search.value.trim()}"`, [...ids]);
+  scheduleHash();
+}
+
+function updateHash() {
+  hashTimer = null;
+  if (!view) return;
+  const parts = [view.id, search.value];
+  if (!lanesBox.checked) parts.push("nolanes");
+  try {
+    history.replaceState(null, "", "#" + parts.map(encodeURIComponent).join("|"));
+  } catch (err) {
+    // Ignore browser rate-limit or file:// SecurityError on replaceState.
+  }
+}
+
+function scheduleHash() {
+  if (hashTimer !== null) clearTimeout(hashTimer);
+  hashTimer = setTimeout(updateHash, 150);
+}
+
+function show(id) {
+  view = viewsById.get(id);
+  select.value = id;
+  draw();
+  const lanes = lanesBox.checked ? view.lanes.length : 0;
+  const groups = view.nodes.filter(n => n.role === "group").length;
+  const outside = view.nodes.filter(n => n.outside).length;
+  stats.textContent = (view.headings.length ?
+      `${groups} groups, ${view.nodes.length - groups} shared sources` :
+      `${view.nodes.length - outside} tables` +
+      (outside ? `, ${outside} outside` : "")) + `, ${view.edges.length} links` +
+      (lanes ? `, ${lanes} lanes` : "");
+  const legend = byIdOf("legend");
+  legend.textContent = "";
+  for (const [role, [label, colour]] of Object.entries(ROLES)) {
+    if (view.nodes.some(n => n.role === role)) {
+      html("span", legend, label).style.background = colour;
+    }
+  }
+  if (view.edges.length) {
+    html("span", legend, "upstream", "up");
+    html("span", legend, "downstream", "down");
+  }
+  if (view.edges.some(e => !e.referenced && !e.runtime_only)) {
+    html("span", legend, "unreferenced", "unreferenced");
+  }
+  if (view.edges.some(e => e.runtime_only)) {
+    html("span", legend, "runtime only", "runtime");
+  }
+  if (outside) html("span", legend, "outside group", "outside");
+  runSearch();
+}
+
+document.getElementById("title").textContent = DATA.title;
+for (const v of DATA.views) {
+  const option = html("option", select, v.name);
+  option.value = v.id;
+}
+select.addEventListener("change", () => show(select.value));
+byIdOf("home").addEventListener("click", () => show(DATA.views[0].id));
+byIdOf("fit").addEventListener("click", fitView);
+lanesBox.addEventListener("change", () => show(view.id));
+reach.addEventListener("change", () => picked && pickNode(picked));
+search.addEventListener("input", runSearch);
+svg.addEventListener("click", () => dragged || runSearch());
+svg.addEventListener("pointerdown", ev => {
+  if (ev.pointerType === "mouse" && (ev.button !== 0 || ev.ctrlKey)) return;
+  if (ev.pointerType === "mouse") ev.preventDefault();
+  if (svg.focus) svg.focus();
+  drag = {id: ev.pointerId, x: ev.clientX - pan.x, y: ev.clientY - pan.y,
+      x0: ev.clientX, y0: ev.clientY};
+  dragged = false;
+});
+window.addEventListener("pointermove", ev => {
+  if (!drag || ev.pointerId !== drag.id) return;
+  if (ev.pointerType === "mouse" && !(ev.buttons & 1)) {
+    drag = null;
+    return;
+  }
+  // The distance from where the drag started, so slow pans count too.
+  const moved =
+      Math.abs(ev.clientX - drag.x0) + Math.abs(ev.clientY - drag.y0) > 3;
+  if (!dragged && moved) {
+    dragged = true;
+    try {
+      if (svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+    } catch (err) {}
+  }
+  pan.x = ev.clientX - drag.x;
+  pan.y = ev.clientY - drag.y;
+  applyPan();
+});
+const endDrag = ev => { if (drag && ev.pointerId === drag.id) drag = null; };
+window.addEventListener("pointerup", endDrag);
+window.addEventListener("pointercancel", endDrag);
+svg.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  if (ev.ctrlKey || ev.metaKey) {
+    const k = Math.min(4, Math.max(0.05, pan.k * Math.exp(-ev.deltaY / 500)));
+    const box = svg.getBoundingClientRect();
+    const mx = ev.clientX - box.left;
+    const my = ev.clientY - box.top;
+    pan.x = mx - (mx - pan.x) * k / pan.k;
+    pan.y = my - (my - pan.y) * k / pan.k;
+    pan.k = k;
+  } else {
+    pan.x -= ev.deltaX;
+    pan.y -= ev.deltaY;
+  }
+  applyPan();
+}, {passive: false});
+svg.addEventListener("keydown", ev => {
+  const step = 40;
+  if (ev.key === "ArrowLeft") pan.x += step;
+  else if (ev.key === "ArrowRight") pan.x -= step;
+  else if (ev.key === "ArrowUp") pan.y += step;
+  else if (ev.key === "ArrowDown") pan.y -= step;
+  else if (ev.key === "0") { ev.preventDefault(); fitView(); return; }
+  else return;
+  ev.preventDefault();
+  applyPan();
+});
+// `#view|query|nolanes`: the view to open, the search text, lanes off.
+let hash = [];
+try {
+  hash = location.hash.slice(1).split("|").map(decodeURIComponent);
+} catch (err) {
+  hash = [];  // A malformed hash opens the overview.
+}
+lanesBox.checked = hash[2] !== "nolanes";
+search.value = hash[1] || "";
+show(DATA.views.some(v => v.id === hash[0]) ? hash[0] : DATA.views[0].id);
+</script>
+</body>
+</html>

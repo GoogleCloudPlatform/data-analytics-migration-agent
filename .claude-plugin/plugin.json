@@ -1,0 +1,19 @@
+{
+  "name": "data-analytics-migration-agent",
+  "version": "0.1.0",
+  "description": "DA Agentic Migrations: skills that migrate Databricks workloads to Google Cloud, with their tools.",
+  "author": {
+    "name": "Google LLC"
+  },
+  "homepage": "https://cloud.google.com/bigquery/docs/migration-intro",
+  "license": "Apache-2.0",
+  "keywords": [
+    "bigquery",
+    "databricks",
+    "migration",
+    "dataproc",
+    "spark",
+    "sql",
+    "google-cloud"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "data-analytics-migration-agent",
+  "owner": {
+    "name": "Google LLC"
+  },
+  "plugins": [
+    {
+      "name": "data-analytics-migration-agent",
+      "source": "./",
+      "description": "DA Agentic Migrations: skills that migrate Databricks workloads to Google Cloud, with their tools.",
+      "version": "0.1.0"
+    }
+  ]
+}

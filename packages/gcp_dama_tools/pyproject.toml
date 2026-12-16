@@ -1,0 +1,139 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcp-dama-tools"
+version = "0.1.0"
+authors = [
+    { name = "Google LLC" },
+]
+description = "Utilities for Agentic Migrations project."
+readme = "README.md"
+
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+]
+
+# External dependencies: packages to be installed by pip from PyPI.
+# Keep bundled dependency constraints in sync when editing dependencies or extras.
+dependencies = [
+    "absl-py>=1.0.0,<3",
+    "databricks-sdk>=0.20.0,<1.0",
+    "immutabledict>=2.0.0,<5",
+    "pydantic>=2.0.0,<3",
+    "pyyaml>=6.0,<7",
+]
+
+[project.optional-dependencies]
+cli = [
+    "absl-py>=1.0.0,<3",
+]
+# For gcp-dama-code-lineage; every third-party import of code_lineage/.
+lineage = [
+    # Tested on DuckDB 1.x only; 2.0 rejects register() after a partly read
+    # result, so code_lineage drains every result with fetchall().
+    "duckdb>=1.5,<2",
+    "pyarrow>=14.0,<30",
+    "pytz>=2020.1,<2030",
+    # requests 2.32.0-2.32.2 override an adapter's custom ssl_context.
+    "requests>=2.32.3,<3",
+    "sqlglot>=30.18,<35",
+]
+
+[project.scripts]
+gcp-dama-action-ledger = "gcp_dama_tools.action_ledger_cli:entrypoint"
+gcp-dama-code-lineage = "gcp_dama_tools.code_lineage.lineage:entrypoint"
+gcp-dama-cross-env-runner = "gcp_dama_tools.cross_env_runner:entrypoint"
+gcp-dama-extract-notebook = "gcp_dama_tools.notebook_extract:entrypoint"
+gcp-dama-fetch-table-tags = "gcp_dama_tools.table_tags_fetcher:entrypoint"
+gcp-dama-generate-dag-skeleton = "gcp_dama_tools.generate_dag_skeleton:entrypoint"
+gcp-dama-get-job-table-lineage = "gcp_dama_tools.get_job_table_lineage:entrypoint"
+gcp-dama-get-unity-table-lineage = "gcp_dama_tools.get_unity_table_lineage:entrypoint"
+gcp-dama-resolve-job-dependencies = "gcp_dama_tools.resolve_job_dependencies:entrypoint"
+gcp-dama-tablemap = "gcp_dama_tools.tablemap:entrypoint"
+gcp-dama-validate-gcp-metadata = "gcp_dama_tools.validate_migration_metadata:entrypoint"
+gcp-dama-validate-metadata = "gcp_dama_tools.validate_migration_metadata:entrypoint"
+
+[project.urls]
+Repository = "https://github.com/GoogleCloudPlatform/data-analytics-migration-agent"
+Issues = "https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/issues"
+Documentation = "https://cloud.google.com/bigquery/docs/migration-intro"
+
+[tool.setuptools]
+py-modules = [
+    "gcp_dama_tools.action_ledger",
+    "gcp_dama_tools.action_ledger_cli",
+    "gcp_dama_tools.bqms_runner",
+    "gcp_dama_tools.config_parser",
+    "gcp_dama_tools.cron_converter",
+    "gcp_dama_tools.cross_env_runner",
+    "gcp_dama_tools.cross_env_runner_guard",
+    "gcp_dama_tools.cross_env_runner_lib",
+    "gcp_dama_tools.databricks_cli",
+    "gcp_dama_tools.databricks_pagination",
+    "gcp_dama_tools.dependency_graph",
+    "gcp_dama_tools.environments_config",
+    "gcp_dama_tools.environments_utils",
+    "gcp_dama_tools.filename_cleaner",
+    "gcp_dama_tools.generate_dag_skeleton",
+    "gcp_dama_tools.generate_dag_skeleton_lib",
+    "gcp_dama_tools.get_job_table_lineage",
+    "gcp_dama_tools.get_unity_table_lineage",
+    "gcp_dama_tools.metadata_files_definitions",
+    "gcp_dama_tools.notebook_extract",
+    "gcp_dama_tools.project",
+    "gcp_dama_tools.resolve_job_dependencies",
+    "gcp_dama_tools.resolve_job_dependencies_lib",
+    "gcp_dama_tools.resolver",
+    "gcp_dama_tools.snowflake_check",
+    "gcp_dama_tools.snowflake_source",
+    "gcp_dama_tools.table_tags_fetcher",
+    "gcp_dama_tools.tablemap",
+    "gcp_dama_tools.type_mapper",
+    "gcp_dama_tools.validate_migration_metadata",
+    "gcp_dama_tools.variables",
+]
+# Stage sibling ../code_lineage as ./code_lineage (see bundled-dirs).
+packages = ["gcp_dama_tools.code_lineage"]
+package-dir = {"gcp_dama_tools" = ""}
+
+[tool.setuptools.package-data]
+# The page template of `lineage pack`.
+"gcp_dama_tools.code_lineage" = ["*.html"]
+
+[tool.agentic-migrations]
+# Sibling directories staged inside this package during wheel builds.
+bundled-dirs = ["code_lineage"]
+
+# The extra each console script needs, when not `cli`; read by the skill
+# validator.
+[tool.agentic-migrations.script-extras]
+gcp-dama-code-lineage = "lineage"
+gcp-dama-extract-notebook = "lineage"
+gcp-dama-get-job-table-lineage = "lineage"
+gcp-dama-get-unity-table-lineage = "lineage"

@@ -17,12 +17,13 @@
 Replicates Databricks dbutils.secrets API using Google Cloud Secret Manager.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 import logging
 import os
 import re
+import sys
 import threading
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TextIO, cast
 
 from google.api_core import exceptions
 from google.cloud import secretmanager
@@ -32,7 +33,12 @@ from . import mapper as gcp_mapper
 
 _DATABRICKS_IDENTIFIER_RE = re.compile(r'[a-zA-Z0-9._-]{1,128}')
 _GCP_SECRET_ID_RE = re.compile(r'[a-zA-Z0-9_-]{1,255}')
+# Matches 'latest', numeric version numbers, and Secret Manager version aliases.
+_GCP_SECRET_VERSION_RE = re.compile(r'[a-zA-Z0-9_-]{1,63}')
 _GCP_PROJECT_ID_RE = re.compile(r'[a-z][a-z0-9-]{4,28}[a-z0-9]')
+_REDACTED = '[REDACTED]'
+# Masking shorter values would also mask unrelated text.
+_MIN_REDACTED_LENGTH = 4
 
 
 class SecretMetadata(NamedTuple):
@@ -129,20 +135,191 @@ def _parse_key_and_version(key: str) -> tuple[str, str]:
 
 
 def _extract_secret_key(
-    secret_id: str,
-    scope: str,
-    project: str,
-    prefixes: tuple[str, ...],
+    secret_id: str, prefixes: tuple[str, ...]
 ) -> str | None:
-  """Extracts the secret key from a GCP secret ID if it matches the scope."""
-  if not scope:
-    return secret_id
+  """Returns the key that `secret_id` holds under one of `prefixes`, or None.
+
+  An empty prefix matches every secret ID.
+
+  Args:
+    secret_id: The Secret Manager secret ID.
+    prefixes: The prefixes that `GcpUtilsSecrets.get` puts before keys.
+
+  Returns:
+    `secret_id` without the first matching prefix, or None if none matches.
+  """
   for prefix in prefixes:
-    if prefix and secret_id.startswith(prefix):
+    if secret_id.startswith(prefix):
       return secret_id.removeprefix(prefix)
-  if project == scope:
-    return secret_id
   return None
+
+
+def _stream_handlers() -> 'list[logging.StreamHandler[Any]]':
+  """Returns the stream handlers of the root logger and all named loggers."""
+  # Snapshot the live logging containers so concurrent `getLogger` or handler
+  # changes on other threads can't mutate them mid-iteration.
+  loggers = [logging.getLogger()] + [
+      logger
+      for logger in list(logging.root.manager.loggerDict.values())
+      if isinstance(logger, logging.Logger)
+  ]
+  handlers: list[logging.StreamHandler[Any]] = []
+  for logger in loggers:
+    handlers.extend(
+        handler
+        for handler in list(logger.handlers)
+        if isinstance(handler, logging.StreamHandler)
+    )
+  return handlers
+
+
+class _RedactingStream:
+  """Text stream that masks registered secret values before writing them."""
+
+  def __init__(self, stream: TextIO, redactor: '_SecretRedactor') -> None:
+    """Initializes the instance.
+
+    Args:
+      stream: The stream that receives the masked text.
+      redactor: Holds the values to mask.
+    """
+    self._stream = stream
+    self._redactor = redactor
+
+  def write(self, text: str) -> int:
+    """Writes `text` with registered secret values masked."""
+    self._stream.write(self._redactor.redact(text))
+    return len(text)
+
+  def writelines(self, lines: Iterable[str]) -> None:
+    """Writes `lines` with registered secret values masked."""
+    for line in lines:
+      self.write(line)
+
+  def __getattr__(self, name: str) -> Any:
+    return getattr(self._stream, name)
+
+
+class _RedactingLogRecordFactory:
+  """Log record factory that masks registered secret values on new records."""
+
+  def __init__(
+      self,
+      previous: Callable[..., logging.LogRecord],
+      redactor: '_SecretRedactor',
+  ) -> None:
+    """Initializes the instance.
+
+    Args:
+      previous: The prior logging record factory to delegate creation to.
+      redactor: Holds the values to mask.
+    """
+    self._previous = previous
+    self._redactor = redactor
+
+  def __call__(self, *args: Any, **kwargs: Any) -> logging.LogRecord:
+    record = self._previous(*args, **kwargs)
+    try:
+      message = record.getMessage()
+    except Exception:  # pylint: disable=broad-exception-caught
+      # Standard logging delegates formatting errors (including custom __str__
+      # failures such as Py4JError) to Handler.handleError instead of crashing
+      # the caller; still mask any secret in raw template, args, or tracebacks.
+      if isinstance(record.msg, str):
+        record.msg = self._redactor.redact(record.msg)
+      if isinstance(record.args, tuple):
+        record.args = tuple(
+            self._redactor.redact(arg) if isinstance(arg, str) else arg
+            for arg in record.args
+        )
+      elif isinstance(record.args, Mapping):
+        record.args = {
+            arg_key: (
+                self._redactor.redact(arg_value)
+                if isinstance(arg_value, str)
+                else arg_value
+            )
+            for arg_key, arg_value in record.args.items()
+        }
+    else:
+      # Records without a secret stay untouched, so handlers still get
+      # structured `msg` payloads and formatters still format exceptions.
+      masked_message = self._redactor.redact(message)
+      if masked_message != message:
+        record.msg = masked_message
+        record.args = ()
+    if record.exc_text:
+      record.exc_text = self._redactor.redact(record.exc_text)
+    elif record.exc_info:
+      exc_text = logging.Formatter().formatException(record.exc_info)
+      masked_exc_text = self._redactor.redact(exc_text)
+      if masked_exc_text != exc_text:
+        record.exc_text = masked_exc_text
+    if record.stack_info:
+      record.stack_info = self._redactor.redact(record.stack_info)
+    return record
+
+
+class _SecretRedactor:
+  """Masks secret values that `GcpUtilsSecrets` returned in process output.
+
+  Like Databricks, it replaces each value with `[REDACTED]`, here in standard
+  output, standard error and log records. It's best-effort, not a security
+  boundary: transformed values, values split across writes, and output that
+  bypasses Python streams and logging (such as JVM logs or subprocesses) keep
+  the value.
+  """
+
+  def __init__(self) -> None:
+    """Initializes the instance with no values to mask."""
+    self._lock = threading.Lock()
+    self._values: tuple[str, ...] = ()
+    self._record_factory: Callable[..., logging.LogRecord] | None = None
+
+  def add(self, value: bytes) -> None:
+    """Masks `value` from now on, installing the output hooks if needed."""
+    try:
+      text = value.decode('utf-8')
+    except UnicodeDecodeError:
+      return  # Binary values can't appear verbatim in text output.
+    if len(text) < _MIN_REDACTED_LENGTH:
+      return
+    with self._lock:
+      if text not in self._values:
+        # Longest first, so a value that contains another one is masked whole.
+        self._values = tuple(
+            sorted((*self._values, text), key=len, reverse=True)
+        )
+      self._install()
+
+  def redact(self, text: str) -> str:
+    """Returns `text` with every registered value replaced by `[REDACTED]`."""
+    for value in self._values:
+      text = text.replace(value, _REDACTED)
+    return text
+
+  def _install(self) -> None:
+    """Wraps the standard streams and the log record factory, if not done."""
+    sys.stdout = self._wrap(sys.stdout)
+    sys.stderr = self._wrap(sys.stderr)
+    if logging.getLogRecordFactory() is not self._record_factory:
+      self._record_factory = _RedactingLogRecordFactory(
+          logging.getLogRecordFactory(), self
+      )
+      logging.setLogRecordFactory(self._record_factory)
+
+  def _wrap(self, stream: TextIO) -> TextIO:
+    """Returns `stream` wrapped in a `_RedactingStream`, wrapping it once."""
+    if stream is None or isinstance(stream, _RedactingStream):
+      return stream
+    wrapper = cast(TextIO, _RedactingStream(stream, self))
+    for handler in _stream_handlers():
+      if handler.stream is stream:
+        handler.setStream(wrapper)
+    return wrapper
+
+
+_REDACTOR = _SecretRedactor()
 
 
 def _key_secret_mappings(
@@ -286,8 +463,9 @@ class GcpUtilsSecretsMappings:
     """Loads secret mappings from a JSON file.
 
     Resolves the mapping file path in priority order from
-    `GCP_UTILS_FS_MAPPINGS_URI`, Spark configuration
-    (`spark.gcp_utils.fs_mappings_uri` or driverEnv), explicit `file_path`, or
+    `GCP_SPARK_UTILS_FS_MAPPINGS_URI`, Spark configuration
+    (`spark.gcp_spark_utils.fs_mappings_uri` or driverEnv), explicit
+    `file_path`, or
     a staged `fs-mappings.json`. When `file_path` is omitted and no source is
     configured, this method is a no-op.
 
@@ -365,85 +543,63 @@ class GcpUtilsSecrets:
     """Returns the secret mappings registry."""
     return self._secret_mappings
 
-  def _resolve_project(self, scope: str, mapping: SecretMapping | None) -> str:
-    """Resolves the target GCP project ID from mapping, default, or scope."""
+  def _resolve_project(self, mapping: SecretMapping | None) -> str | None:
+    """Returns the mapping's GCP project, else the default project.
+
+    Args:
+      mapping: Optional secret mapping to inspect before falling back.
+
+    Returns:
+      The configured GCP project ID, or None (or empty string) if neither
+      `mapping` nor the default project specifies one.
+    """
     if mapping and mapping.gcp_project_id:
       return mapping.gcp_project_id
-    if self._default_project:
-      return self._default_project
-    return scope if _GCP_PROJECT_ID_RE.fullmatch(scope) else ''
-
-  def _candidate_from_mappings(
-      self, scope: str, secret_key: str, version: str
-  ) -> str | None:
-    """Resolves candidate resource name from configured secret mappings."""
-    mapping: SecretMapping | None = self._secret_mappings.get_mapping(
-        scope, secret_key
-    )
-    if not mapping:
-      return None
-
-    project: str = self._resolve_project(scope, mapping)
-    if not project:
-      return None
-
-    secret_name: str
-    if mapping.key:
-      secret_name = mapping.gcp_secret_id or secret_key
-    else:
-      secret_name = f'{mapping.gcp_secret_id}{secret_key}'
-    return _build_secret_version_path(project, secret_name, version)
-
-  def _candidates_from_default_project(
-      self, scope: str, secret_key: str, version: str
-  ) -> list[str]:
-    """Generates candidate resource names using the default GCP project."""
-    if not self._default_project:
-      return []
-
-    secret_names = (
-        [f'{scope}_{secret_key}', f'{scope}-{secret_key}', secret_key]
-        if scope
-        else [secret_key]
-    )
-    return [
-        _build_secret_version_path(self._default_project, secret_name, version)
-        for secret_name in secret_names
-    ]
-
-  def _candidate_from_scope_as_project(
-      self, scope: str, secret_key: str, version: str
-  ) -> str | None:
-    """Returns candidate resource name treating scope as GCP project ID."""
-    if (
-        scope
-        and scope != self._default_project
-        and _GCP_PROJECT_ID_RE.fullmatch(scope)
-    ):
-      return _build_secret_version_path(scope, secret_key, version)
-    return None
+    return self._default_project
 
   def _candidate_resource_names(
       self, scope: str, secret_key: str, version: str
   ) -> list[str]:
-    """Builds a deduplicated list of candidate Secret Manager resource names."""
-    candidates: list[str] = []
+    """Returns the Secret Manager versions to try for `scope` and `secret_key`.
 
-    mapped_candidate = self._candidate_from_mappings(scope, secret_key, version)
-    if mapped_candidate:
-      candidates.append(mapped_candidate)
+    A key-level or scope-level mapping names the only candidate. Without one,
+    the default project's `{scope}_{key}` and `{scope}-{key}` secrets are
+    tried, or its `{key}` secret when `scope` is empty. Invalid secret IDs and
+    invalid version names are skipped.
 
-    candidates.extend(
-        self._candidates_from_default_project(scope, secret_key, version)
-    )
+    Args:
+      scope: The Databricks secret scope.
+      secret_key: The secret key, without a version suffix.
+      version: The secret version to access.
 
-    scope_project_candidate = self._candidate_from_scope_as_project(
-        scope, secret_key, version
-    )
-    if scope_project_candidate:
-      candidates.append(scope_project_candidate)
+    Returns:
+      The deduplicated candidate resource names, possibly none.
 
-    return list(dict.fromkeys(candidates))
+    Raises:
+      ValueError: If no GCP project can be resolved for the secret.
+    """
+    mapping = self._secret_mappings.get_mapping(scope, secret_key)
+    project = self._resolve_project(mapping)
+    if not project:
+      raise ValueError(
+          f"Cannot resolve secret '{secret_key}' in scope '{scope}': no GCP"
+          ' project is configured.'
+      )
+    if mapping and mapping.key:
+      secret_names = [mapping.gcp_secret_id or secret_key]
+    elif mapping:
+      secret_names = [f'{mapping.gcp_secret_id}{secret_key}']
+    elif scope:
+      secret_names = [f'{scope}_{secret_key}', f'{scope}-{secret_key}']
+    else:
+      secret_names = [secret_key]
+    if not _GCP_SECRET_VERSION_RE.fullmatch(version):
+      return []
+    return [
+        _build_secret_version_path(project, secret_name, version)
+        for secret_name in dict.fromkeys(secret_names)
+        if _GCP_SECRET_ID_RE.fullmatch(secret_name)
+    ]
 
   def get(self, scope: str, key: str) -> str:
     """Gets the string value of a secret from Google Cloud Secret Manager.
@@ -451,7 +607,7 @@ class GcpUtilsSecrets:
     Replicates Databricks dbutils.secrets.get.
 
     Args:
-      scope: The secret scope name or GCP project ID.
+      scope: The secret scope name.
       key: The secret key / name, optionally with version (e.g. "my_key:2").
 
     Returns:
@@ -460,6 +616,8 @@ class GcpUtilsSecrets:
     Raises:
       ValueError: If no GCP project can be resolved for the secret.
       KeyError: If the secret is not found in the specified scope.
+      exceptions.GoogleAPICallError: If Secret Manager fails with an error
+        other than NotFound or PermissionDenied.
     """
     return self.getBytes(scope, key).decode('utf-8')
 
@@ -468,10 +626,11 @@ class GcpUtilsSecrets:
   def getBytes(self, scope: str, key: str) -> bytes:
     """Gets the raw bytes value of a secret from Google Cloud Secret Manager.
 
-    Replicates Databricks dbutils.secrets.getBytes.
+    Replicates Databricks dbutils.secrets.getBytes. Values that are valid UTF-8
+    text are masked as `[REDACTED]` in later output (see `_SecretRedactor`).
 
     Args:
-      scope: The secret scope name or GCP project ID.
+      scope: The secret scope name.
       key: The secret key / name, optionally with version.
 
     Returns:
@@ -480,14 +639,15 @@ class GcpUtilsSecrets:
     Raises:
       ValueError: If no GCP project can be resolved for the secret.
       KeyError: If the secret is not found in the specified scope.
+      exceptions.GoogleAPICallError: If Secret Manager fails with an error
+        other than NotFound or PermissionDenied.
     """
     secret_key, version = _parse_key_and_version(key)
     candidates = self._candidate_resource_names(scope, secret_key, version)
-
     if not candidates:
-      raise ValueError(
-          f"Cannot resolve secret '{key}' in scope '{scope}': no GCP project"
-          ' configured and scope is not a valid project.'
+      raise KeyError(
+          f"Secret '{key}' not found in scope '{scope}': it doesn't map to a"
+          ' valid Secret Manager secret ID and version.'
       )
 
     last_exception: exceptions.GoogleAPICallError | None = None
@@ -495,19 +655,19 @@ class GcpUtilsSecrets:
     for resource_name in candidates:
       try:
         response = client.access_secret_version(request={'name': resource_name})
-        return response.payload.data
       except (exceptions.NotFound, exceptions.PermissionDenied) as e:
+        # Secret Manager reports a secret that the caller can't see as
+        # PermissionDenied whether it exists or not, so both mean: try the next
+        # name of this scope.
         last_exception = e
         logging.debug(
             'Cannot access secret at %s (%r), trying next candidate...',
             resource_name,
             e,
         )
-      except exceptions.GoogleAPICallError as e:
-        last_exception = e
-        logging.warning(
-            'Error accessing secret version %s: %r', resource_name, e
-        )
+        continue
+      _REDACTOR.add(response.payload.data)
+      return response.payload.data
 
     raise KeyError(
         f"Secret '{key}' not found in scope '{scope}'."
@@ -521,10 +681,11 @@ class GcpUtilsSecrets:
     Replicates Databricks dbutils.secrets.list.
 
     Args:
-      scope: The secret scope name or GCP project ID.
+      scope: The secret scope name.
 
     Returns:
-      A list of SecretMetadata objects with the secret keys.
+      A list of SecretMetadata objects with the secret keys that `get` can
+      find in the scope.
 
     Raises:
       ValueError: If no GCP project is configured to list secrets.
@@ -534,7 +695,7 @@ class GcpUtilsSecrets:
     scope_mapping: SecretMapping | None = self._secret_mappings.get_mapping(
         scope, ''
     )
-    project: str = self._resolve_project(scope, scope_mapping)
+    project: str | None = self._resolve_project(scope_mapping)
     if not project:
       raise ValueError('No GCP project configured to list secrets.')
 
@@ -544,12 +705,14 @@ class GcpUtilsSecrets:
         if mapping.scope == scope and mapping.key
     }
 
-    prefixes: tuple[str, ...] = ()
-    if scope:
-      if scope_mapping and scope_mapping.gcp_secret_id:
-        prefixes = (scope_mapping.gcp_secret_id, f'{scope}_', f'{scope}-')
-      else:
-        prefixes = (f'{scope}_', f'{scope}-')
+    # The prefixes that `_candidate_resource_names` puts before keys.
+    prefixes: tuple[str, ...]
+    if scope_mapping:
+      prefixes = (scope_mapping.gcp_secret_id,)
+    elif scope:
+      prefixes = (f'{scope}_', f'{scope}-')
+    else:
+      prefixes = ('',)
 
     try:
       secrets_pager = self._get_client().list_secrets(
@@ -557,7 +720,7 @@ class GcpUtilsSecrets:
       )
       for secret in secrets_pager:
         secret_id = secret.name.split('/')[-1]
-        extracted_key = _extract_secret_key(secret_id, scope, project, prefixes)
+        extracted_key = _extract_secret_key(secret_id, prefixes)
         if extracted_key:
           results_by_key.setdefault(
               extracted_key, SecretMetadata(key=extracted_key)

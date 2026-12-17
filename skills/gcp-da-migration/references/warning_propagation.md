@@ -9,7 +9,7 @@
 ## 1. Capture and Classify Unsupported Features and Limitations
 
 Whenever any skill or Python CLI script (`gcp-dama-*`, `dbx-dump`,
-`python-datagen`, or `gcp_utils`) encounters an unsupported feature,
+`python-datagen`, or `gcp_spark_utils`) encounters an unsupported feature,
 dialect/syntax incompatibility, data type or schema mismatch, proprietary SQL
 extension, skipped workspace object, `-- MANUAL REVIEW` marker, or **emits a
 Python `Warning:` / `WARNING:` / `logging.warning` / `warnings.warn` message to

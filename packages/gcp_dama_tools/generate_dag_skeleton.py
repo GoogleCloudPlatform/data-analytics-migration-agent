@@ -113,13 +113,38 @@ def _load_job_from_workspace(
 def _save_job_json(
     job_json: dict[str, Any], input_source: str, workspace_dir: str
 ) -> None:
-  """Saves job JSON to workspace directory."""
+  """Saves the job to `jobs/<id>.json`, redacted with dbx-dumper's rules."""
+  # pylint: disable=g-import-not-at-top
+  try:
+    if __package__ == "gcp_dama_tools":  # dbx-dumper is a separate wheel.
+      from dbx_dumper.dumpers import jobs as dbx_jobs  # pyrefly: ignore[missing-import]
+    else:  # In the source tree, dbx_dumper is a sibling package.
+      from ..dbx_dumper.dbx_dumper.dumpers import jobs as dbx_jobs
+  except ImportError as e:
+    # Never save the job unredacted.
+    logging.exception(
+        "Saving job %s needs dbx-dumper, which is not installed (%r); nothing"
+        " was saved.",
+        input_source,
+        e,
+    )
+    sys.exit(1)
+  # pylint: enable=g-import-not-at-top
+  redact_secrets = getattr(dbx_jobs, "redact_secrets", None)
+  if not callable(redact_secrets):
+    logging.error(
+        "Saving job %s needs dbx-dumper>=0.1.5, which has redact_secrets;"
+        " upgrade dbx-dumper. Nothing was saved.",
+        input_source,
+    )
+    sys.exit(1)
+  redacted = redact_secrets(job_json)
   jobs_dir = pathlib.Path(workspace_dir) / "jobs"
   jobs_dir.mkdir(parents=True, exist_ok=True)
   local_job_file = jobs_dir / f"{input_source}.json"
   try:
     with local_job_file.open("w", encoding="utf-8") as f:
-      json.dump(job_json, f, indent=2)
+      json.dump(redacted, f, indent=2)
     logging.info("Saved downloaded job definition to %s", local_job_file)
   except OSError as e:
     logging.warning("Failed to save downloaded job JSON: %s", e)

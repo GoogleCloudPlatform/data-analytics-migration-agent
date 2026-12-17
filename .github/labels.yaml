@@ -50,14 +50,6 @@
   color: ffffc7
   description: Desirable enhancement or fix. May not be included in next release.
 
-- name: 'do not merge'
-  color: d93f0b
-  description: Indicates a pull request not ready for merge, due to either quality
-    or timing.
-
-- name: 'status: help wanted'
-  color: 8befd7
-  description: 'Status: Unplanned work open to contributions from the community.'
 - name: 'status: feedback wanted'
   color: 8befd7
   description: 'Status: waiting for feedback from community or issue author.'

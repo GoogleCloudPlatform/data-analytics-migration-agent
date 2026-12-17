@@ -39,12 +39,18 @@ and allow parallelization.
 
 1.  **Pre-Action Check**: Invoke `gcp-am-action-ledger` with command
     `get_history` for `SOURCE_PATH` to recall previous transformations,
-    decisions, and context.
+    decisions, and context. Skip it when the ledger has no `.jsonl` file for
+    `SOURCE_PATH`, as `gcp-am-action-ledger` Step 3 describes.
 2.  **Load Source**: Read the content of the Python file at `SOURCE_PATH`.
 3.  **Translate Code**: Invoke `gcp-am-translate-python-code-unit-dbx` to
     translate the file content. Pass metadata regarding the context (e.g., file
-    snippet) to inform parsing rules. Don't add initialization code for
-    `dbutils`: `gcp-spark-utils` defines it at runtime.
+    snippet) to inform parsing rules. Follow `gcp-am-map-proprietary-code-dbx`
+    section 2 for `dbutils` imports: by default (Dataproc Serverless scripts,
+    whose templates set `GCP_SPARK_UTILS_AUTO_INIT=1`), don't add `dbutils`
+    initialization or import code. Only if the translated script still
+    references `dbutils` and runs without that variable (for example in an
+    Airflow `PythonOperator` or a local run), add
+    `from gcp_spark_utils import dbutils`.
 4.  **Save File**: Write the translated content to `TARGET_PATH`.
 5.  **Post-Action Logging**: Invoke `gcp-am-action-ledger` with command
     `log_action` to record `--category="code"`, `--action="translated"`, the

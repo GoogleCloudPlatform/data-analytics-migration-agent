@@ -27,16 +27,23 @@ read and follow the instructions in
 
 ## Operational Rules
 
-Read `../gcp-da-migration/references/warning_propagation.md`.
+*   Read `../gcp-da-migration/references/warning_propagation.md`.
+*   While running this skill, read only the workspace files that the code unit
+    references, the caller passes, or the steps below name, including files that
+    a skill or reference a step sends you to tells you to read (a targeted
+    search for such a file is fine); don't sweep the workspace (`find .`,
+    `ls -R`) or open other notes, docs, archives, or `source/` dumps.
 
 ## Dependencies
 
 *   `gcp-am-map-proprietary-code-dbx` (for proprietary runtime APIs and magic
     commands like `dbutils.notebook.run`, `dbutils.notebook.exit`,
     `dbutils.widgets`, `%run`, `%md`, `%sql`, `%fs`)
-*   `gcp-am-map-tables` (for table name and catalog resolution)
+*   `gcp-am-map-tables` (only to build mappings, pick a namespace, resolve
+    repeated `targetName`s, or handle a `gcp-dama-tablemap` error other than
+    `command not found` or `No mapping found`; Step 3 gives the `find` and `get`
+    calls)
 *   `gcp-am-translate-sql` (for translating embedded SQL queries)
-*   `gcp-da-hosted-spark` (for Dataproc batch properties on Iceberg targets)
 
 ## Inputs
 
@@ -68,7 +75,7 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
         (such as `%run`, `dbutils.notebook.run`, `dbutils.notebook.exit`,
         `dbutils.widgets`), delegate to `gcp-am-map-proprietary-code-dbx` to
         translate them into in-process dynamic scope execution supported by
-        `gcp_utils`.
+        `gcp_spark_utils`.
     *   For `%run <path>`, apply Modular Python Refactoring: extract the
         referenced notebook into a clean `.py` module, refactor global variable
         mutations, and replace `%run` with explicit Python `import` statements.
@@ -77,17 +84,29 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
 
     *   Identify explicit imports from proprietary Databricks packages (e.g.,
         `dbruntime`, `dbutils`).
-    *   `dbutils` is injected at runtime by `gcp_utils` (see
-        `gcp-am-map-proprietary-code-dbx`, section 2). **Remove** proprietary
-        `dbutils` imports, and don't add `gcp_utils` imports or initialization
-        code for `dbutils`.
-    *   `gcp_utils` defines `dbutils` at startup but never `spark`, and Dataproc
-        Serverless batches don't predefine `spark` either; only
-        `dbutils.notebook.run` passes its child script an isolated `spark` in
-        its global namespace. When a script that Dataproc runs (a batch entry
-        point or a `dbutils.notebook.run` child, not a notebook cell) uses
-        `spark` without assigning it, add this once after its imports, with no
-        other builder options (`gcp-da-hosted-spark` owns batch properties):
+    *   **Remove** proprietary `dbutils` imports. If the translated code no
+        longer references `dbutils`, don't add any `gcp_spark_utils` import.
+        Otherwise, whether it needs `from gcp_spark_utils import dbutils`
+        depends on where it runs (see `gcp-am-map-proprietary-code-dbx`, section
+        2):
+        *   By default (Dataproc Serverless PySpark scripts, whose job templates
+            set `GCP_SPARK_UTILS_AUTO_INIT=1`), don't add it or other
+            initialization code: `gcp_spark_utils` defines `dbutils` at startup.
+        *   When `METADATA` targets a native Airflow `PythonOperator` or
+            `@task`, or the code otherwise runs without that variable, add it
+            with the other imports only if the translated code still references
+            `dbutils`.
+        *   For a notebook cell, don't add it:
+            `gcp-am-migrate-dbx-jupyter-notebook` adds one first cell when the
+            translated notebook references `dbutils`.
+    *   `gcp_spark_utils` never defines `spark` (its startup hook defines only
+        `dbutils`), and Dataproc Serverless batches don't predefine `spark`
+        either; only `dbutils.notebook.run` passes its child script an isolated
+        `spark` in its global namespace. When a script that Dataproc runs (a
+        batch entry point or a `dbutils.notebook.run` child, not a notebook
+        cell) uses `spark` without assigning it, add this once after its
+        imports, with no other builder options (`gcp-da-hosted-spark` owns batch
+        properties):
 
         ```python
         from pyspark.sql import SparkSession
@@ -105,23 +124,23 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
         scripts import (for example ones extracted from `%run`) take `spark` as
         an argument instead of creating a session when imported. This step and
         `gcp-am-map-proprietary-code-dbx` cover everything translated code uses
-        from `gcp_utils`, so don't inspect its installed package, wheels, or
-        zips.
-    *   `FileInfo` and `MountInfo` tuples are defined in the `gcp_utils.fs`
-        module. If you see explicit imports for these from Databricks
-        proprietary libraries, **replace** them with `from gcp_utils.fs import
-        FileInfo, MountInfo`.
+        from `gcp_spark_utils`, so don't inspect its installed package, wheels,
+        or zips.
+    *   `FileInfo` and `MountInfo` tuples are defined in the
+        `gcp_spark_utils.fs` module. If you see explicit imports for these from
+        Databricks proprietary libraries, **replace** them with
+        `from gcp_spark_utils.fs import FileInfo, MountInfo`.
     *   **`dbutils.jobs.taskValues` Translation**: By default (for Dataproc
         Serverless PySpark scripts), retain `dbutils.jobs.taskValues` calls so
-        `gcp_utils.jobs` emulates them via GCS state persistence. Only when
-        `METADATA` explicitly targets a native Airflow `PythonOperator` or
+        `gcp_spark_utils.jobs` emulates them via GCS state persistence. Only
+        when `METADATA` explicitly targets a native Airflow `PythonOperator` or
         `@task`, refactor `dbutils.jobs.taskValues.set(key, value)` to
         `ti.xcom_push(key=key, value=value)` and
         `dbutils.jobs.taskValues.get(...)` to `ti.xcom_pull(...)`.
-    *   `SecretMetadata` tuples are defined in the `gcp_utils.secrets` module.
-        If you see explicit imports for these from Databricks proprietary
-        libraries, **replace** them with `from gcp_utils.secrets import
-        SecretMetadata`.
+    *   `SecretMetadata` tuples are defined in the `gcp_spark_utils.secrets`
+        module. If you see explicit imports for these from Databricks
+        proprietary libraries, **replace** them with
+        `from gcp_spark_utils.secrets import SecretMetadata`.
     *   `dbutils.secrets` operations (`dbutils.secrets.get(...)`,
         `dbutils.secrets.getBytes(...)`, `dbutils.secrets.list(...)`) are
         supported directly via the `dbutils` emulation layer. Do not rewrite
@@ -259,8 +278,8 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
                 public datasets. Resolve the development project from the
                 development entry of `gcp/environments.yaml`
                 (`development: true` without `reference: true`): its `project`,
-                or `bqms.project` if `project` is omitted, resolving any
-                `${VAR:-default}` value as
+                or `bqms.project` if `project` is omitted. Only if that value
+                contains a `${...}` variable, resolve it as
                 `../gcp-da-migration/references/environments.md` §3 describes.
                 If several development entries exist, use the one named for this
                 session, else ask the user (or report the ambiguity to the
@@ -380,8 +399,8 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
 
 5.  **Preserve Business Logic**:
 
-    *   Modify only what is needed for GCP compatibility and `gcp_utils` parity;
-        do not alter business logic or refactor unrelated code.
+    *   Modify only what is needed for GCP compatibility and `gcp_spark_utils`
+        parity; do not alter business logic or refactor unrelated code.
 
 6.  **Validate Translated Output (`validate -> fix -> retry`, max 3 attempts)**:
 

@@ -5,7 +5,7 @@ description: >-
   Migrations workflows, printing the compatibility report without proactively
   fixing any flagged issues. Diagnoses core system utilities, validation JDK
   compatibility, BQMS validation CLI binary, migration CLI tools (dbx-dump,
-  gcp-dama-*, gcp-utils, gcp-utils-mapper-cli), Databricks authentication, GCP
+  gcp-dama-*, gcp-spark-utils, gcp-spark-utils-mapper-cli), Databricks authentication, GCP
   application default credentials (ADC), BQMS validation configs (Arrow setting
   and inline credentials such as tokens, client secrets, or passwords), optional
   workspace structure, and Snowflake workspace readiness (via gcp-dama-tablemap
@@ -61,15 +61,23 @@ read and follow the instructions in
     compatibility report directly to the user and stop (when migration CLI
     checks fail, include the relevant `## Tool Bootstrap` commands for the user
     to run, or wait for explicit user confirmation before executing them). The
-    report MUST NOT be in a table format. It MUST strictly follow this format
-    structure:
+    report MUST NOT be in a table format. Wrap all check lines below
+    `### Diagnostic Summary` inside a single `text` fenced code block (never
+    un-fenced Markdown prose, which collapses checks into one paragraph and
+    mangles `*` globs), and separate consecutive checks with one blank line
+    inside the code block:
 
-    ```
+    ````markdown
     ### Diagnostic Summary
 
+    ```text
     [status_bracket] Check Title ( check_name )
          detail_or_remediation_line
+
+    [status_bracket] Next Check Title ( next_check_name )
+         detail_or_remediation_line
     ```
+    ````
 
     Format rules:
 
@@ -79,20 +87,22 @@ read and follow the instructions in
         be indented by 7 spaces and start with `! `.
     -   Use `[✗]` for FAIL status. Detail or remediation lines for FAIL should
         be indented by 7 spaces and start with `! `.
+    -   Separate consecutive check blocks with one blank line inside the `text`
+        code block.
     -   Example PASS output:
 
-        ```
-        [✓] Validation JDK Compatibility (validation_jdk_compatibility )
+        ```text
+        [✓] Validation JDK Compatibility ( validation_jdk_compatibility )
              - Validation JDK version 21.0.2 (Major 21) at
                /projects/java/bin/java (sourced from system PATH)
                is compatible.
         ```
     -   Example FAIL output:
 
-        ```
-        [✗] Core System Utilities ( core_system_utilities)
-               ! Missing required tools:  uv . Installed tools:
-                 bash ,  python3 ,  databricks ,  gcloud.
+        ```text
+        [✗] Core System Utilities ( core_system_utilities )
+               ! Missing required tools: uv. Installed tools:
+                 bash, python3, databricks, gcloud.
                ! Install missing tools: uv and ensure they are
                  available in your PATH: link to documentation or
                  command or /gcp-da-migration skill
@@ -111,14 +121,14 @@ credentials:
 4.  **Databricks Dumper CLI (`dbx-dump`)**: Verified by checking an explicit
     binary override (`--dbx_dump_path` / `AGENTIC_MIGRATIONS_DBX_DUMP_PATH`) or
     `dbx-dump` on `PATH` (fails with bootstrap remediation when missing).
-5.  **Migration CLI Tools (`gcp-dama-*`, `gcp-utils`, `gcp-utils-mapper-cli`)**:
-    Verified on `PATH` (`gcp-dama-tablemap`, `gcp-dama-action-ledger`,
-    `gcp-dama-validate-metadata`, `gcp-dama-validate-gcp-metadata`,
-    `gcp-dama-code-lineage`, `gcp-utils`, `gcp-utils-mapper-cli`;
-    `--tablemap_path` / `AGENTIC_MIGRATIONS_TABLEMAP_PATH` also satisfies
-    `gcp-dama-tablemap`), and smoke-tested for required extras
-    (`gcp-dama-code-lineage --help` for `[lineage]`,
-    `gcp-utils-mapper-cli --only_check_flags` for `[cli]`).
+5.  **Migration CLI Tools (`gcp-dama-*`, `gcp-spark-utils`,
+    `gcp-spark-utils-mapper-cli`)**: Verified on `PATH` (`gcp-dama-tablemap`,
+    `gcp-dama-action-ledger`, `gcp-dama-validate-metadata`,
+    `gcp-dama-validate-gcp-metadata`, `gcp-dama-code-lineage`,
+    `gcp-spark-utils`, `gcp-spark-utils-mapper-cli`; `--tablemap_path` /
+    `AGENTIC_MIGRATIONS_TABLEMAP_PATH` also satisfies `gcp-dama-tablemap`), and
+    smoke-tested for required extras (`gcp-dama-code-lineage --help` for
+    `[lineage]`, `gcp-spark-utils-mapper-cli --only_check_flags` for `[cli]`).
 6.  **Databricks Authentication**: Valid authentication profiles or environment
     variables (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`).
 7.  **GCP Application Default Credentials (ADC)**: Valid GCP credentials for
@@ -172,15 +182,16 @@ and human-readable diagnostics on `stderr`.
 ## Tool Bootstrap
 
 These commands are for the user to run once so every skill can invoke bare
-commands (`dbx-dump`, `gcp-dama-*`, `gcp-utils`, `gcp-utils-mapper-cli`).
-Consistent with `## Agent Guidelines`, do not execute them automatically during
-diagnostics; print them alongside the compatibility report for the user to run,
-or wait for explicit user confirmation:
+commands (`dbx-dump`, `gcp-dama-*`, `gcp-spark-utils`,
+`gcp-spark-utils-mapper-cli`). Consistent with `## Agent Guidelines`, do not
+execute them automatically during diagnostics; print them alongside the
+compatibility report for the user to run, or wait for explicit user
+confirmation:
 
 ```bash
 uv tool install --force "gcp-dama-tools[cli,lineage]>=0.1.0,<0.2"
 uv tool install --force "dbx-dumper>=0.1.5,<0.2"
-uv tool install --force "gcp-spark-utils[cli]>=0.1.11,<0.2"
+uv tool install --force "gcp-spark-utils[cli]>=0.1.12,<0.2"
 ```
 
 ## When to Use This Skill

@@ -63,7 +63,7 @@ def reset_dbutils() -> None:
 
 
 class _LazyDbutilsProxy:
-  """Defers importing `gcp_utils.api` until user code accesses `dbutils.<attr>`."""
+  """Defers importing `gcp_spark_utils.api` until user code accesses `dbutils.<attr>`."""
 
   def __getattr__(self, name: str) -> Any:
     if name not in _PUBLIC_ATTRS:

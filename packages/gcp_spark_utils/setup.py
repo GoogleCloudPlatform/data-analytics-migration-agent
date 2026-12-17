@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Setuptools hook that ships `gcp_utils_autoload.pth` at the wheel root."""
+"""Setuptools hook that ships `gcp_spark_utils_autoload.pth` at the wheel root."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import pathlib
 import setuptools
 from setuptools.command import build_py
 
-_PTH_FILE = 'gcp_utils_autoload.pth'
+_PTH_FILE = 'gcp_spark_utils_autoload.pth'
 
 
 class _BuildPyWithPth(build_py.build_py):

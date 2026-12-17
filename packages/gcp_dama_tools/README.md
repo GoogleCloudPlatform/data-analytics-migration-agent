@@ -74,7 +74,8 @@ All CLI tools are exposed via
     --from "gcp-dama-tools[lineage]==0.1.0" gcp-dama-code-lineage run --config
     lineage.yaml` (see [Code-only Lineage](#code-only-lineage)).
 *   `gcp-dama-generate-dag-skeleton`: Generate an Airflow DAG skeleton from a
-    Databricks Job JSON definition.
+    Databricks Job JSON definition. A job fetched by ID is saved to
+    `jobs/<id>.json` with dbx-dumper's secret redaction applied.
 *   `gcp-dama-resolve-job-dependencies`: Resolve transitive notebook and table
     dependencies for a Databricks job.
 *   `gcp-dama-cross-env-runner`: Run cross-environment Databricks and Cloud

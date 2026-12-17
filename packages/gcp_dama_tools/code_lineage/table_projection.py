@@ -71,6 +71,9 @@ ORDER BY e.src_id, flow_path_id, cell, line, e.edge_kind, e.dst_id,
 """
 _LEVELS = tuple(model.Level)
 _LITERAL = model.EvidenceKind.LITERAL
+_EMPTY_ALIASES: Mapping[str, dataset_aliases.AliasGroup] = (
+    types.MappingProxyType({})
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,7 +182,9 @@ class Projection:
 
   edges: tuple[TableEdge, ...]
   datasets: Mapping[str, DatasetUse]
-  aliases: Mapping[str, dataset_aliases.AliasGroup] = types.MappingProxyType({})
+  aliases: Mapping[str, dataset_aliases.AliasGroup] = dataclasses.field(
+      default_factory=lambda: _EMPTY_ALIASES
+  )
   alias_map: dataset_aliases.AliasMap = dataset_aliases.NO_ALIASES
 
 

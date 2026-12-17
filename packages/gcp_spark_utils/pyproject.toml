@@ -56,8 +56,8 @@ cli = [
 ]
 
 [project.scripts]
-gcp-utils = "gcp_utils.cli:entrypoint"
-gcp-utils-mapper-cli = "gcp_utils.mapper_spark_cli:entrypoint"
+gcp-spark-utils = "gcp_spark_utils.cli:entrypoint"
+gcp-spark-utils-mapper-cli = "gcp_spark_utils.mapper_spark_cli:entrypoint"
 
 [project.urls]
 Repository = "https://github.com/GoogleCloudPlatform/data-analytics-migration-agent"
@@ -66,22 +66,22 @@ Documentation = "https://cloud.google.com/bigquery/docs/migration-intro"
 
 [tool.setuptools]
 py-modules = [
-    "gcp_utils.api",
-    "gcp_utils.cli",
-    "gcp_utils.dbutils",
-    "gcp_utils.fs",
-    "gcp_utils.jobs",
-    "gcp_utils.mapper",
-    "gcp_utils.mapper_spark",
-    "gcp_utils.mapper_spark_cli",
-    "gcp_utils.notebook",
-    "gcp_utils.secrets",
-    "gcp_utils.widgets",
-    "gcp_utils.zip_sitecustomize",
+    "gcp_spark_utils.api",
+    "gcp_spark_utils.cli",
+    "gcp_spark_utils.dbutils",
+    "gcp_spark_utils.fs",
+    "gcp_spark_utils.jobs",
+    "gcp_spark_utils.mapper",
+    "gcp_spark_utils.mapper_spark",
+    "gcp_spark_utils.mapper_spark_cli",
+    "gcp_spark_utils.notebook",
+    "gcp_spark_utils.secrets",
+    "gcp_spark_utils.widgets",
+    "gcp_spark_utils.zip_sitecustomize",
 ]
-package-dir = {"gcp_utils" = ""}
+package-dir = {"gcp_spark_utils" = ""}
 
 # Single source of truth for the package version; setuptools reads it statically
 # from `__init__.py` without importing the module.
 [tool.setuptools.dynamic]
-version = { attr = "gcp_utils.__version__" }
+version = { attr = "gcp_spark_utils.__version__" }

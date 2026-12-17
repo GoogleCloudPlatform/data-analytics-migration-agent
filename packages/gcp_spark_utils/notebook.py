@@ -20,23 +20,42 @@ import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
+import functools
+import importlib.abc
+import importlib.machinery
 import logging
 import os
 import pathlib
 import posixpath
+import shutil
 import sys
 import threading
+import types
 from typing import Any
 import uuid
 import zipfile
 from . import widgets as gcp_widgets
 
 _logger = logging.getLogger(__name__)
+# Upper bound on the uncompressed bytes extracted from an archive for one
+# script and the `.py` files beside it.
+_MAX_EXTRACTED_BYTES = 64 * 1024 * 1024
+# Upper bound on the number of files extracted from an archive for one script
+# and the `.py` files beside it.
+_MAX_EXTRACTED_FILES = 256
+# Archive members are copied in chunks of this size, which bounds the memory
+# used to inflate a stored or deflated member.
+_EXTRACT_CHUNK_BYTES = 64 * 1024
+# The only compression methods whose chunked reads stay bounded; `zipimport`
+# also loads only these.
+_EXTRACTABLE_COMPRESSION_TYPES = frozenset(
+    {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+)
 _ACTIVE_DBUTILS: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "gcp_utils_active_dbutils", default=None
+    "gcp_spark_utils_active_dbutils", default=None
 )
 _CURRENT_NOTEBOOK_DIR: contextvars.ContextVar[pathlib.Path | None] = (
-    contextvars.ContextVar("gcp_utils_current_notebook_dir", default=None)
+    contextvars.ContextVar("gcp_spark_utils_current_notebook_dir", default=None)
 )
 
 
@@ -45,14 +64,38 @@ class _ImportScopeState:
   """Tracks active `_importable` reference count and cleanup state for a dir."""
 
   entry: str
-  was_on_sys_path: bool
   preexisting_modules: set[str]
   stashed_modules: dict[str, Any] = dataclasses.field(default_factory=dict)
   refcount: int = 1
 
 
+class _ChildNotebookFinder(importlib.abc.MetaPathFinder):
+  """Finds top-level imports beside the child notebook of this context.
+
+  Outside a child run, it finds nothing, so other threads and the caller keep
+  their own imports. Inside one, it searches the child's folder before
+  `sys.path`, as Databricks does, without changing `sys.path`.
+  """
+
+  def find_spec(
+      self,
+      fullname: str,
+      path: Sequence[str] | None,
+      target: types.ModuleType | None = None,
+  ) -> importlib.machinery.ModuleSpec | None:
+    """Returns the spec for `fullname` with the child's folder searched first."""
+    directory = _CURRENT_NOTEBOOK_DIR.get()
+    if path is not None or directory is None:
+      # Submodules are found through their package's `__path__`.
+      return None
+    return importlib.machinery.PathFinder.find_spec(
+        fullname, [str(directory), *sys.path], target
+    )
+
+
 _IMPORT_LOCK = threading.Lock()
 _ACTIVE_IMPORT_SCOPES: dict[pathlib.Path, _ImportScopeState] = {}
+_CHILD_NOTEBOOK_FINDER = _ChildNotebookFinder()
 
 
 def get_active_dbutils() -> Any:
@@ -189,77 +232,111 @@ def _sibling_module_names(directory: pathlib.Path) -> set[str]:
   return names
 
 
-def _injected_import_dirs() -> set[str]:
-  """Returns `sys.path` entries temporarily injected by `_importable`."""
-  with _IMPORT_LOCK:
-    return {
-        state.entry
-        for state in _ACTIVE_IMPORT_SCOPES.values()
-        if not state.was_on_sys_path
-    }
+def _install_child_notebook_finder() -> None:
+  """Puts the child notebook finder just before `PathFinder`, once.
+
+  Built-in and frozen modules keep precedence, as they did over `sys.path`.
+  The finder stays installed: it finds nothing outside a child run, and
+  removing it could make an import that runs in another thread at that moment
+  skip the next finder.
+  """
+  if _CHILD_NOTEBOOK_FINDER in sys.meta_path:
+    return
+  index = next(
+      (
+          i
+          for i, finder in enumerate(sys.meta_path)
+          if finder is importlib.machinery.PathFinder
+      ),
+      len(sys.meta_path),
+  )
+  sys.meta_path.insert(index, _CHILD_NOTEBOOK_FINDER)
+
+
+def _stash_conflicting_sibling_modules(
+    resolved_dir: pathlib.Path,
+    other_active_dirs: Sequence[pathlib.Path],
+) -> dict[str, Any]:
+  """Stashes active-scope modules colliding with `resolved_dir` siblings."""
+  if not other_active_dirs:
+    return {}
+  sibling_names = _sibling_module_names(resolved_dir)
+  stashed: dict[str, Any] = {}
+  for mod_name, mod in list(sys.modules.items()):
+    top_level = mod_name.split(".", 1)[0]
+    if top_level in sibling_names and any(
+        _module_is_in_dir(mod, other_dir) for other_dir in other_active_dirs
+    ):
+      stashed[mod_name] = sys.modules.pop(mod_name)
+  return stashed
+
+
+def _acquire_import_scope(resolved_dir: pathlib.Path) -> None:
+  """Registers `resolved_dir` as active and stashes conflicting modules."""
+  _install_child_notebook_finder()
+  state = _ACTIVE_IMPORT_SCOPES.get(resolved_dir)
+  if state is not None:
+    state.refcount += 1
+    return
+  stashed = _stash_conflicting_sibling_modules(
+      resolved_dir, list(_ACTIVE_IMPORT_SCOPES)
+  )
+  preexisting = {
+      name
+      for name, mod in sys.modules.items()
+      if _module_is_in_dir(mod, resolved_dir)
+  }
+  _ACTIVE_IMPORT_SCOPES[resolved_dir] = _ImportScopeState(
+      entry=str(resolved_dir),
+      preexisting_modules=preexisting,
+      stashed_modules=stashed,
+  )
+
+
+def _release_import_scope(resolved_dir: pathlib.Path) -> None:
+  """Decrements `resolved_dir`'s refcount and cleans up its modules at zero."""
+  state = _ACTIVE_IMPORT_SCOPES[resolved_dir]
+  state.refcount -= 1
+  if state.refcount:
+    return
+  del _ACTIVE_IMPORT_SCOPES[resolved_dir]
+  if state.entry not in sys.path:
+    sys.path_importer_cache.pop(state.entry, None)
+  for mod_name, mod in list(sys.modules.items()):
+    if mod_name not in state.preexisting_modules and _module_is_in_dir(
+        mod, resolved_dir
+    ):
+      sys.modules.pop(mod_name, None)
+  sys.modules.update(state.stashed_modules)
 
 
 @contextlib.contextmanager
 def _importable(directory: pathlib.Path) -> Iterator[None]:
-  """Lets a child notebook import modules beside it and cleans them up on exit."""
+  """Lets a child notebook import modules beside it and cleans them up on exit.
+
+  The modules are importable only in the context that runs the child (see
+  `_ChildNotebookFinder`); `sys.path` stays unchanged.
+
+  Args:
+    directory: The folder of the child notebook.
+
+  Yields:
+    None, while the child notebook runs.
+  """
   resolved_dir = directory.resolve()
-  entry = str(resolved_dir)
   with _IMPORT_LOCK:
-    state = _ACTIVE_IMPORT_SCOPES.get(resolved_dir)
-    if state is not None:
-      state.refcount += 1
-    else:
-      other_active_dirs = list(_ACTIVE_IMPORT_SCOPES)
-      stashed: dict[str, Any] = {}
-      if other_active_dirs:
-        sibling_names = _sibling_module_names(resolved_dir)
-        for mod_name, mod in list(sys.modules.items()):
-          top_level = mod_name.split(".", 1)[0]
-          if top_level in sibling_names and any(
-              _module_is_in_dir(mod, other_dir)
-              for other_dir in other_active_dirs
-          ):
-            stashed[mod_name] = sys.modules.pop(mod_name)
-      was_on_sys_path = entry in sys.path
-      preexisting = {
-          name
-          for name, mod in sys.modules.items()
-          if _module_is_in_dir(mod, resolved_dir)
-      }
-      sys.path.insert(0, entry)
-      _ACTIVE_IMPORT_SCOPES[resolved_dir] = _ImportScopeState(
-          entry=entry,
-          was_on_sys_path=was_on_sys_path,
-          preexisting_modules=preexisting,
-          stashed_modules=stashed,
-      )
+    _acquire_import_scope(resolved_dir)
   try:
     yield
   finally:
     with _IMPORT_LOCK:
-      state = _ACTIVE_IMPORT_SCOPES[resolved_dir]
-      state.refcount -= 1
-      if state.refcount == 0:
-        del _ACTIVE_IMPORT_SCOPES[resolved_dir]
-        with contextlib.suppress(ValueError):
-          sys.path.remove(state.entry)
-        if state.entry not in sys.path:
-          sys.path_importer_cache.pop(state.entry, None)
-        for mod_name, mod in list(sys.modules.items()):
-          if mod_name not in state.preexisting_modules and _module_is_in_dir(
-              mod, resolved_dir
-          ):
-            sys.modules.pop(mod_name, None)
-        sys.modules.update(state.stashed_modules)
+      _release_import_scope(resolved_dir)
 
 
 def _find_on_filesystem(candidates: Sequence[str]) -> pathlib.Path | None:
   """Searches for candidates on local filesystem directories and sys.path."""
-  injected_dirs = _injected_import_dirs()
   search_dirs = [pathlib.Path.cwd(), pathlib.Path.cwd() / "gcp"] + [
-      pathlib.Path(p)
-      for p in sys.path
-      if p and p not in injected_dirs and os.path.isdir(p)
+      pathlib.Path(p) for p in sys.path if os.path.isdir(p)
   ]
   for cand in candidates:
     p = pathlib.Path(cand)
@@ -330,15 +407,18 @@ def _find_member(names: Sequence[str], candidates: Sequence[str]) -> str | None:
 
 
 def _extract_member(
-    zf: zipfile.ZipFile, member: str, root: pathlib.Path
+    zf: zipfile.ZipFile, member: str, dest: pathlib.Path
 ) -> pathlib.Path:
-  """Extracts `member` under `root` atomically, unless it is already there."""
-  dest = _safe_extraction_dest(root, member)
+  """Extracts `member` to validated `dest` atomically, unless already there."""
   if not dest.is_file():
     dest.parent.mkdir(parents=True, exist_ok=True)
     temp = dest.with_name(f".{dest.name}.tmp.{uuid.uuid4().hex}")
-    temp.write_bytes(zf.read(member))
-    os.replace(temp, dest)
+    try:
+      with zf.open(member) as src, temp.open("wb") as dst:
+        shutil.copyfileobj(src, dst, _EXTRACT_CHUNK_BYTES)
+      os.replace(temp, dest)
+    finally:
+      temp.unlink(missing_ok=True)
   return dest.resolve()
 
 
@@ -348,16 +428,62 @@ def _extract_member_with_siblings(
     member: str,
     root: pathlib.Path,
 ) -> pathlib.Path:
-  """Extracts `member` and sibling `.py` modules in the same folder."""
-  resolved_member = _extract_member(zf, member, root)
+  """Extracts `member` and sibling `.py` modules in the same folder.
+
+  Args:
+    zf: The open archive.
+    names: Member names of `zf`.
+    member: The script to extract.
+    root: The folder to extract into.
+
+  Returns:
+    The resolved path of the extracted `member`.
+
+  Raises:
+    ValueError: If `member` or any sibling is unsafe to extract
+      (`_safe_extraction_dest`), uses a compression method other than stored or
+      deflated, exceeds `_MAX_EXTRACTED_FILES` files, or uncompresses to more
+      than `_MAX_EXTRACTED_BYTES`. Nothing is written to disk on failure.
+  """
   folder = os.path.dirname(member)
-  for name in names:
-    if (
-        name != member
-        and name.endswith(".py")
-        and os.path.dirname(name) == folder
-    ):
-      _extract_member(zf, name, root)
+  siblings = list(
+      dict.fromkeys(
+          name
+          for name in names
+          if name != member
+          and name.endswith(".py")
+          and os.path.dirname(name) == folder
+      )
+  )
+  targets = (member, *siblings)
+  if len(targets) > _MAX_EXTRACTED_FILES:
+    raise ValueError(
+        f"Archive member {member!r} and the .py files beside it total"
+        f" {len(targets)} files, more than the {_MAX_EXTRACTED_FILES}-file"
+        f" limit: {zf.filename}"
+    )
+  dests = [(name, _safe_extraction_dest(root, name)) for name in targets]
+  infos = [zf.getinfo(name) for name in targets]
+  for info in infos:
+    if info.compress_type not in _EXTRACTABLE_COMPRESSION_TYPES:
+      raise ValueError(
+          f"Archive member {info.filename!r} uses compression method"
+          f" {info.compress_type}; only stored and deflated members are"
+          f" extracted: {zf.filename}"
+      )
+  # `ZipExtFile` never returns more than a member's declared size, so this
+  # bounds what `_extract_member` writes. Its chunked reads bound the memory
+  # used to inflate, even when the declared size understates the payload.
+  total_bytes = sum(info.file_size for info in infos)
+  if total_bytes > _MAX_EXTRACTED_BYTES:
+    raise ValueError(
+        f"Archive member {member!r} and the .py files beside it uncompress to"
+        f" {total_bytes} bytes, more than the {_MAX_EXTRACTED_BYTES}-byte"
+        f" limit: {zf.filename}"
+    )
+  resolved_member = _extract_member(zf, member, dests[0][1])
+  for name, dest in dests[1:]:
+    _extract_member(zf, name, dest)
   return resolved_member
 
 
@@ -379,8 +505,10 @@ def _extract_zip_candidate(
     candidate matches.
 
   Raises:
-    ValueError: If a member is unsafe to extract (`_safe_extraction_dest`) or
-      a candidate is ambiguous.
+    ValueError: If a member is unsafe to extract (`_safe_extraction_dest`), a
+      candidate is ambiguous, or the extraction would use an unsupported
+      compression method or exceed `_MAX_EXTRACTED_FILES` or
+      `_MAX_EXTRACTED_BYTES`.
   """
   if not (zip_path and zip_path.endswith(".zip") and os.path.isfile(zip_path)):
     return None
@@ -425,6 +553,37 @@ def _candidate_zip_paths() -> list[str]:
   return paths
 
 
+def _inspect_zip_for_exact(
+    zip_path: str,
+    candidates: Sequence[str],
+    root: pathlib.Path,
+) -> tuple[pathlib.Path | None, list[str] | None]:
+  """Extracts an exact match from `zip_path`, else returns its namelist."""
+  try:
+    with zipfile.ZipFile(zip_path) as zf:
+      names = zf.namelist()
+      exact = _find_exact_member(names, candidates)
+      if exact is not None:
+        return _extract_member_with_siblings(zf, names, exact, root), None
+      return None, names
+  except (zipfile.BadZipFile, OSError, KeyError) as e:
+    _logger.debug("Failed to inspect zip archive %s: %r", zip_path, e)
+    return None, None
+
+
+def _find_suffix_matches(
+    archive_names: Sequence[tuple[str, Sequence[str]]],
+    suffix: str,
+) -> list[tuple[str, str]]:
+  """Returns all `(zip_path, member)` pairs whose member ends with `suffix`."""
+  matches: list[tuple[str, str]] = []
+  for zip_path, names in archive_names:
+    for name in names:
+      if name.endswith(suffix):
+        matches.append((zip_path, name))
+  return matches
+
+
 def _resolve_from_zip_archives(
     candidates: Sequence[str],
 ) -> pathlib.Path | None:
@@ -441,8 +600,10 @@ def _resolve_from_zip_archives(
     The resolved path of the extracted script, or None if no archive matches.
 
   Raises:
-    ValueError: If a matched member is unsafe to extract or a suffix matches
-      more than one archive member.
+    ValueError: If a matched member is unsafe to extract, a suffix matches
+      more than one archive member, or the extraction would use an unsupported
+      compression method or exceed `_MAX_EXTRACTED_FILES` or
+      `_MAX_EXTRACTED_BYTES`.
   """
   zip_paths = _candidate_zip_paths()
   if not zip_paths:
@@ -451,25 +612,17 @@ def _resolve_from_zip_archives(
   archive_names: list[tuple[str, list[str]]] = []
 
   for zip_path in zip_paths:
-    try:
-      with zipfile.ZipFile(zip_path) as zf:
-        names = zf.namelist()
-        exact = _find_exact_member(names, candidates)
-        if exact is not None:
-          return _extract_member_with_siblings(zf, names, exact, root)
-        archive_names.append((zip_path, names))
-    except (zipfile.BadZipFile, OSError, KeyError) as e:
-      _logger.debug("Failed to inspect zip archive %s: %r", zip_path, e)
+    extracted, names = _inspect_zip_for_exact(zip_path, candidates, root)
+    if extracted is not None:
+      return extracted
+    if names is not None:
+      archive_names.append((zip_path, names))
 
   for cand in candidates:
     if not cand.endswith(".py"):
       continue
     suffix = "/" + cand.lstrip("/")
-    matches: list[tuple[str, str]] = []
-    for zip_path, names in archive_names:
-      for name in names:
-        if name.endswith(suffix):
-          matches.append((zip_path, name))
+    matches = _find_suffix_matches(archive_names, suffix)
     if len(matches) > 1:
       matched_members = [member for _, member in matches]
       raise ValueError(
@@ -564,6 +717,74 @@ def _load_code(path: pathlib.Path) -> str:
   return path.read_text(encoding="utf-8")
 
 
+def _cancel_spark_job_group(spark_context: Any, job_group_id: str) -> None:
+  """Best-effort cancels the Spark job group for a timed-out child notebook."""
+  cancel = getattr(spark_context, "cancelJobGroup", None)
+  if cancel is None:
+    return
+  try:
+    cancel(job_group_id)
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    # Py4J and Spark Connect errors share no narrower base class; keep the
+    # caller's TimeoutError as the primary failure.
+    _logger.debug("Failed to cancel Spark job group %s: %r", job_group_id, e)
+
+
+def _execute_child_script(
+    *,
+    context: gcp_widgets.WidgetContext,
+    run_args: Mapping[str, str],
+    child_dbutils: Any,
+    spark_context: Any,
+    job_group_id: str,
+    path: str,
+    resolved_path: pathlib.Path,
+    code_content: str,
+    child_namespace: dict[str, Any],
+) -> str:
+  """Executes compiled child notebook source inside isolated scopes."""
+  with (
+      _execution_scope(
+          context,
+          run_args,
+          child_dbutils,
+          spark_context,
+          job_group_id,
+          path,
+          resolved_path.parent,
+      ),
+      _importable(resolved_path.parent),
+  ):
+    try:
+      code_obj = compile(code_content, str(resolved_path), "exec")
+      exec(code_obj, child_namespace)
+      return ""
+    except NotebookExitException as exit_exc:
+      return exit_exc.value
+
+
+def _run_with_timeout(
+    fn: Callable[[], str],
+    timeout_seconds: int,
+    path: str,
+    spark_context: Any,
+    job_group_id: str,
+) -> str:
+  """Runs `fn` in a worker thread with a timeout, cancelling Spark on expiry."""
+  executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+  ctx = contextvars.copy_context()
+  try:
+    future = executor.submit(ctx.run, fn)
+    return future.result(timeout=timeout_seconds)
+  except concurrent.futures.TimeoutError as exc:
+    _cancel_spark_job_group(spark_context, job_group_id)
+    raise TimeoutError(
+        f"Notebook execution timed out after {timeout_seconds} seconds: {path}"
+    ) from exc
+  finally:
+    executor.shutdown(wait=False, cancel_futures=True)
+
+
 class Notebook:
   """Drop-in replacement for Databricks dbutils.notebook."""
 
@@ -625,8 +846,11 @@ class Notebook:
       TimeoutError: If execution exceeds `timeout_seconds`.
       FileNotFoundError: If the target script cannot be resolved.
       ValueError: If the target script is found in a zip archive under an
-        unsafe member name (path traversal or a symlink escape) or matches
-        several archive members ambiguously.
+        unsafe member name (path traversal or a symlink escape), matches
+        several archive members ambiguously, exceeds `_MAX_EXTRACTED_FILES`
+        files, or would uncompress, with the `.py` files beside it, to more
+        than `_MAX_EXTRACTED_BYTES`, or if one of those files uses a
+        compression method other than stored or deflated.
       Exception: Any unhandled exception raised during script execution.
     """
     run_args: Mapping[str, str] = arguments if arguments is not None else {}
@@ -660,47 +884,23 @@ class Notebook:
         "__builtins__": builtins,
     }
 
-    def _execute() -> str:
-      with (
-          _execution_scope(
-              self._context,
-              run_args,
-              child_dbutils,
-              spark_context,
-              job_group_id,
-              path,
-              resolved_path.parent,
-          ),
-          _importable(resolved_path.parent),
-      ):
-        try:
-          code_obj = compile(code_content, str(resolved_path), "exec")
-          exec(code_obj, child_namespace)
-          return ""
-        except NotebookExitException as exit_exc:
-          return exit_exc.value
-
+    execute = functools.partial(
+        _execute_child_script,
+        context=self._context,
+        run_args=run_args,
+        child_dbutils=child_dbutils,
+        spark_context=spark_context,
+        job_group_id=job_group_id,
+        path=path,
+        resolved_path=resolved_path,
+        code_content=code_content,
+        child_namespace=child_namespace,
+    )
     if timeout_seconds and timeout_seconds > 0:
-      executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-      ctx = contextvars.copy_context()
-      try:
-        future = executor.submit(ctx.run, _execute)
-        return future.result(timeout=timeout_seconds)
-      except concurrent.futures.TimeoutError as exc:
-        if spark_context is not None and hasattr(
-            spark_context, "cancelJobGroup"
-        ):
-          try:
-            spark_context.cancelJobGroup(job_group_id)
-          except Exception:  # pylint: disable=broad-except
-            pass
-        raise TimeoutError(
-            f"Notebook execution timed out after {timeout_seconds} seconds:"
-            f" {path}"
-        ) from exc
-      finally:
-        executor.shutdown(wait=False, cancel_futures=True)
-    return _execute()
+      return _run_with_timeout(
+          execute, timeout_seconds, path, spark_context, job_group_id
+      )
+    return execute()
 
   def _get_active_spark(self) -> Any:
     """Returns the explicit SparkSession, else `get_active_spark()`."""

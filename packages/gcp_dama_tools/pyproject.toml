@@ -44,6 +44,8 @@ classifiers = [
 dependencies = [
     "absl-py>=1.0.0,<3",
     "databricks-sdk>=0.20.0,<1.0",
+    # First-party: gcp-dama-generate-dag-skeleton redacts with its rules.
+    "dbx-dumper>=0.1.5,<0.2.0",
     "immutabledict>=2.0.0,<5",
     "pydantic>=2.0.0,<3",
     "pyyaml>=6.0,<7",
@@ -125,6 +127,14 @@ package-dir = {"gcp_dama_tools" = ""}
 [tool.setuptools.package-data]
 # The page template of `lineage pack`.
 "gcp_dama_tools.code_lineage" = ["*.html"]
+
+[tool.uv.sources]
+# dbx-dumper is not on PyPI yet. uv uses this for `uv lock`, `uv sync` and
+# installs from this directory or an unpacked sdist (`uv pip install .`,
+# `uvx --from <dir>`), which then need the sibling `../dbx_dumper` (present here
+# and in the OSS `packages/` tree) or `--no-sources`. Wheels, sdist archives and
+# pip ignore it. Remove it and re-lock once dbx-dumper is on PyPI.
+dbx-dumper = { path = "../dbx_dumper" }
 
 [tool.agentic-migrations]
 # Sibling directories staged inside this package during wheel builds.

@@ -364,6 +364,24 @@ wheels = [
 ]
 
 [[package]]
+name = "dbx-dumper"
+source = { directory = "../dbx_dumper" }
+dependencies = [
+    { name = "absl-py" },
+    { name = "databricks-sdk" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "absl-py", specifier = ">=1.0.0,<3" },
+    { name = "databricks-sdk", specifier = ">=0.20.0,<1.0" },
+    { name = "pydantic", specifier = ">=2.0.0,<3" },
+    { name = "pyyaml", specifier = ">=6.0,<7" },
+]
+
+[[package]]
 name = "duckdb"
 version = "1.5.6"
 source = { registry = "https://pypi.org/simple" }
@@ -406,6 +424,7 @@ source = { editable = "." }
 dependencies = [
     { name = "absl-py" },
     { name = "databricks-sdk" },
+    { name = "dbx-dumper" },
     { name = "immutabledict" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -428,6 +447,7 @@ requires-dist = [
     { name = "absl-py", specifier = ">=1.0.0,<3" },
     { name = "absl-py", marker = "extra == 'cli'", specifier = ">=1.0.0,<3" },
     { name = "databricks-sdk", specifier = ">=0.20.0,<1.0" },
+    { name = "dbx-dumper", directory = "../dbx_dumper" },
     { name = "duckdb", marker = "extra == 'lineage'", specifier = ">=1.5,<2" },
     { name = "immutabledict", specifier = ">=2.0.0,<5" },
     { name = "pyarrow", marker = "extra == 'lineage'", specifier = ">=14.0,<30" },

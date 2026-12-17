@@ -21,14 +21,15 @@ on:
     - cron: '0 4 * * 1'
 
 permissions:
-  security-events: write
+  actions: read
   contents: read
+  security-events: write
 
 jobs:
   scan:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@375a0e8ebdc98e99b02ac4338a724f5750f21213 # v2.3.1
     with:
       scan-args: |-
-        --lockfile=uv.lock:./packages/gcp_utils/uv.lock
+        --lockfile=uv.lock:./packages/gcp_spark_utils/uv.lock
         --lockfile=uv.lock:./packages/gcp_dama_tools/uv.lock
         --lockfile=uv.lock:./packages/dbx_dumper/uv.lock

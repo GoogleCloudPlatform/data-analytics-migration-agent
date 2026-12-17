@@ -14,11 +14,11 @@ metadata:
 
 This skill guides the translation of proprietary Databricks orchestration,
 parameterization, control-flow primitives, and magic commands to GCP-compatible
-constructs using the **`gcp_utils` In-Process Dynamic Scope Runner** and modular
-refactoring. All Databricks ETL notebooks are converted to standalone Python
-scripts (`.py`) during migration. Apply minimal necessary modifications to make
-the code functional on GCP, preserving source structure while leveraging the
-`gcp_utils` shim for `dbutils` API parity.
+constructs using the **`gcp_spark_utils` In-Process Dynamic Scope Runner** and
+modular refactoring. All Databricks ETL notebooks are converted to standalone
+Python scripts (`.py`) during migration. Apply minimal necessary modifications
+to make the code functional on GCP, preserving source structure while leveraging
+the `gcp_spark_utils` shim for `dbutils` API parity.
 
 ## Usage attribution
 
@@ -35,7 +35,7 @@ Read `../gcp-da-migration/references/warning_propagation.md`.
 ## 1. Overview of Proprietary Databricks APIs & GCP Equivalents
 
 Below is the mapping of Databricks API primitives and magic commands to their
-GCP / Python equivalents and in-memory shim mechanisms in `gcp_utils`:
+GCP / Python equivalents and in-memory shim mechanisms in `gcp_spark_utils`:
 
 *   **`dbutils.widgets.text / dropdown / ...`**
 
@@ -61,8 +61,8 @@ GCP / Python equivalents and in-memory shim mechanisms in `gcp_utils`:
 
     *   **Role**: Sub-job execution.
     *   **Target Architecture**: In-process dynamic scope execution.
-    *   **Shim Mechanism**: Handled via `gcp_utils.notebook.run(path, timeout,
-        args)`.
+    *   **Shim Mechanism**: Handled via
+        `gcp_spark_utils.notebook.run(path, timeout, args)`.
 
 *   **`dbutils.notebook.exit(value)`**
 
@@ -92,23 +92,28 @@ GCP / Python equivalents and in-memory shim mechanisms in `gcp_utils`:
 
 ## 2. `dbutils` at Runtime
 
-Migrated scripts call `dbutils` as they did on Databricks. `gcp-spark-utils`
-defines `dbutils` when Python starts, through `gcp_utils_autoload.pth` when its
-wheel is installed, or through the `sitecustomize.py` at the root of
-`gcp_utils.zip` (built with `gcp-utils bundle-zip --output gcp_utils.zip`) in
-`--py-files`. Don't add initialization code or `gcp_utils` imports for it.
+Migrated scripts call `dbutils` as they did on Databricks. When
+`GCP_SPARK_UTILS_AUTO_INIT=1` is set, `gcp-spark-utils` defines `dbutils` when
+Python starts, through `gcp_spark_utils_autoload.pth` when its wheel is
+installed, or through the `sitecustomize.py` at the root of
+`gcp_spark_utils.zip` (built with
+`gcp-spark-utils bundle-zip --output gcp_spark_utils.zip`) in `--py-files`.
+Without the variable, the startup hooks do nothing. Don't add initialization
+code or `gcp_spark_utils` imports for scripts that run with it.
 
 *   On first use, `dbutils` loads filesystem and secret mappings from the
-    `GCP_UTILS_FS_MAPPINGS_URI` environment variable (on Dataproc Serverless,
-    `spark.dataproc.driverEnv.GCP_UTILS_FS_MAPPINGS_URI`) or the
-    `spark.gcp_utils.fs_mappings_uri` property, else from a staged
-    `fs-mappings.json` (`./`, `config/`, or `--files`). `GCP_UTILS_REGION` and
-    `GCP_UTILS_WORKSPACE` limit them to one region and workspace. Do **not**
-    hardcode environment-specific `gs://` bucket URIs in translated `.py`
-    scripts.
-*   Add `from gcp_utils import dbutils` only where startup hooks don't run: a
-    notebook kernel that gets `gcp_utils` after it starts (for example through
-    `spark.submit.pyFiles`), `python -S` or `-I`, or `GCP_UTILS_AUTO_INIT=0`.
+    `GCP_SPARK_UTILS_FS_MAPPINGS_URI` environment variable (on Dataproc
+    Serverless, `spark.dataproc.driverEnv.GCP_SPARK_UTILS_FS_MAPPINGS_URI`) or
+    the `spark.gcp_spark_utils.fs_mappings_uri` property, else from a staged
+    `fs-mappings.json` (`./`, `config/`, or `--files`). `GCP_SPARK_UTILS_REGION`
+    and `GCP_SPARK_UTILS_WORKSPACE` limit them to one region and workspace. Do
+    **not** hardcode environment-specific `gs://` bucket URIs in translated
+    `.py` scripts.
+*   When translated code still references `dbutils`, add
+    `from gcp_spark_utils import dbutils` only where startup hooks don't run: a
+    process without `GCP_SPARK_UTILS_AUTO_INIT=1`, a notebook kernel that gets
+    `gcp_spark_utils` after it starts (for example through
+    `spark.submit.pyFiles`), or `python -S` or `-I`.
 
 --------------------------------------------------------------------------------
 
@@ -182,17 +187,18 @@ wheel is installed, or through the `sitecustomize.py` at the root of
 
 ### 3.4 Namespace Clean-Room & Variable Bleed Prevention
 
-*   **Variable Isolation**: `gcp_utils.notebook.run()` compiles and executes
-    child scripts in a fresh, isolated dictionary namespace (`child_namespace`).
+*   **Variable Isolation**: `gcp_spark_utils.notebook.run()` compiles and
+    executes child scripts in a fresh, isolated dictionary namespace
+    (`child_namespace`).
 *   **Clean-Room Guarantee**: Global variables, helper functions, and imports
     defined inside a child script do NOT bleed into the parent scope or
     cross-contaminate subsequent child runs.
 
 ### 3.5 SQL Temp View & Catalog Isolation
 
-*   **Session Isolation**: `gcp_utils.notebook.run()` initializes an isolated
-    Spark catalog session for the child via `child_spark =
-    parent_spark.newSession()`.
+*   **Session Isolation**: `gcp_spark_utils.notebook.run()` initializes an
+    isolated Spark catalog session for the child via
+    `child_spark = parent_spark.newSession()`.
 *   **Temp View Protection**: Temporary views created inside the child (e.g.
     `df.createOrReplaceTempView("temp_data")`) reside exclusively in the child
     session's catalog and do NOT pollute or overwrite the parent session's
@@ -226,10 +232,10 @@ wheel is installed, or through the `sitecustomize.py` at the root of
 
 *   **Timeout Enforcement & Executor Stage Termination**: The `timeout_seconds`
     parameter is strictly enforced using an in-process `ThreadPoolExecutor`.
-    When a child script exceeds the deadline, `gcp_utils.notebook.run()` calls
-    `sparkContext.cancelJobGroup(job_group_id)` to terminate running stages and
-    tasks on executors, preventing orphaned compute leaks and cluster resource
-    exhaustion, and raises `TimeoutError`.
+    When a child script exceeds the deadline, `gcp_spark_utils.notebook.run()`
+    calls `sparkContext.cancelJobGroup(job_group_id)` to terminate running
+    stages and tasks on executors, preventing orphaned compute leaks and cluster
+    resource exhaustion, and raises `TimeoutError`.
 *   **Clean Recovery**: The parent script can catch `TimeoutError`, log the
     incident, and resume execution without freezing the Spark driver:
 
@@ -249,27 +255,27 @@ When executing migrated parent-child workloads on Dataproc Serverless:
     scripts invoked via `dbutils.notebook.run()` must be resolvable on the
     driver filesystem. Include all referenced child `.py` scripts in
     `--py-files`.
-*   **`gcp_utils` Archive Staging**: Build a deterministic `gcp_utils.zip`
-    archive with `gcp-utils bundle-zip --output gcp_utils.zip` and supply it in
+*   **`gcp_spark_utils` Archive Staging**: Build a deterministic
+    `gcp_spark_utils.zip` archive with
+    `gcp-spark-utils bundle-zip --output gcp_spark_utils.zip` and supply it in
     `--py-files` (see `gcp-am-deploy-dependencies-dataproc` for GCS upload and
-    Dataproc Serverless staging details). If `gcp-utils` returns
+    Dataproc Serverless staging details). If `gcp-spark-utils` returns
     `command not found`, follow the `## Tool Bootstrap` instructions in
     `gcp-da-migration-doctor` to install the migration CLIs (or run
     `gcp-da-migration-doctor` to diagnose missing prerequisites).
 *   **Mapping Files Staging**: Configure the `fs-mappings.json` URI externally
     via
-    `runtime_config.properties["spark.dataproc.driverEnv.GCP_UTILS_FS_MAPPINGS_URI"]`
-    (which injects `GCP_UTILS_FS_MAPPINGS_URI` into the driver environment), the
-    `spark.gcp_utils.fs_mappings_uri` Spark property, or
+    `runtime_config.properties["spark.dataproc.driverEnv.GCP_SPARK_UTILS_FS_MAPPINGS_URI"]`
+    (which injects `GCP_SPARK_UTILS_FS_MAPPINGS_URI` into the driver
+    environment), the `spark.gcp_spark_utils.fs_mappings_uri` Spark property, or
     `--files=gs://<staging-bucket>/fs-mappings.json` (`file_uris` in Airflow),
     so `dbutils` loads it on first use without hardcoding environment-specific
     bucket URIs in Python source files.
 *   **Implicit `dbutils` Opt-In**: Set
-    `spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT=1` and
-    `spark.executorEnv.GCP_UTILS_AUTO_INIT=1` in the batch properties. Runtime
-    images that preinstall `gcp-spark-utils` may turn its startup hooks off with
-    `GCP_UTILS_AUTO_INIT=0`, which also disables the `sitecustomize.py` in
-    `gcp_utils.zip`.
+    `spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT=1` and
+    `spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT=1` in the batch properties.
+    Without them, the startup hooks of `gcp-spark-utils`, including the
+    `sitecustomize.py` in `gcp_spark_utils.zip`, don't define `dbutils`.
 *   **Standard Dataproc Serverless Batch Submission Template**:
 
     ```bash
@@ -280,9 +286,9 @@ When executing migrated parent-child workloads on Dataproc Serverless:
         --region=us-central1 \
         --service-account=<dataproc-sa> \
         --subnet=<dataproc-subnet> \
-        --py-files=gs://<staging-bucket>/dependencies/gcp_utils.zip,gs://<staging-bucket>/code/helper.py \
+        --py-files=gs://<staging-bucket>/dependencies/gcp_spark_utils.zip,gs://<staging-bucket>/code/helper.py \
         --files=gs://<staging-bucket>/fs-mappings.json \
-        --properties="spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT=1,spark.executorEnv.GCP_UTILS_AUTO_INIT=1,spark.jars.packages=io.delta:delta-spark_2.13:3.2.1,spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension,spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
+        --properties="spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT=1,spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT=1,spark.jars.packages=io.delta:delta-spark_2.13:3.2.1,spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension,spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog"
     ```
 
 --------------------------------------------------------------------------------
@@ -315,7 +321,7 @@ When encountering `%run <path>`, perform **Modular Python Refactoring via
     *   **Minimal Modifications Principle**: Perform only the minimal
         modifications necessary to make the code functional on GCP. Preserve the
         original source structure, variable names, and logic, while leveraging
-        the `gcp_utils` shim for `dbutils` API parity instead of rewriting
+        the `gcp_spark_utils` shim for `dbutils` API parity instead of rewriting
         working logic.
     *   **Module Identifier Sanitization**: Sanitize module filenames to form
         valid PEP 8 Python identifiers (`^[a-zA-Z_][a-zA-Z0-9_]*$`):
@@ -461,8 +467,8 @@ When encountering `%run <path>`, perform **Modular Python Refactoring via
     *   **Strategy B (Dataproc Serverless / Remote Spark)**:
         *   Retain `dbutils.jobs.taskValues.set(key, value)` and
             `dbutils.jobs.taskValues.get(taskKey, key, ...)` calls, which are
-            emulated via `gcp_utils.jobs.taskValues` using GCS state storage
-            under: `gs://{TASK_VALUES_BUCKET}/{DAG_ID}/{RUN_ID}/`
+            emulated via `gcp_spark_utils.jobs.taskValues` using GCS state
+            storage under: `gs://{TASK_VALUES_BUCKET}/{DAG_ID}/{RUN_ID}/`
             `task_values/{TASK_ID}/{key}.json`.
 
 --------------------------------------------------------------------------------

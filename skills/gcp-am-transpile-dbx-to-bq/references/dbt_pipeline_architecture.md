@@ -134,7 +134,8 @@ Catalog Volumes (`spark.read.parquet("abfss://...")`,
 1.  **Map the Storage Path**: Look up or author path mappings in
     `mappings/fs-mappings.json` (or `fs-mappings.json` /
     `migration/fs-mappings.json`, see `gcp-am-generate-spark-fs-mappings`) using
-    the nested `filesystem_mappings` schema expected by `gcp_utils.mapper`:
+    the nested `filesystem_mappings` schema expected by
+    `gcp_spark_utils.mapper`:
 
     ```json
     {"<region>": {"<workspace_name>": {"filesystem_mappings": [
@@ -149,14 +150,14 @@ Catalog Volumes (`spark.read.parquet("abfss://...")`,
 
     Validate JSON syntax with `python3 -m json.tool mappings/fs-mappings.json`
     and validate the mapping schema with
-    `gcp-utils-mapper-cli --mapping_file=mappings/fs-mappings.json` (accepts
-    flags only—no positional path argument). A valid populated file with URI
-    schemes (`abfss://`, `s3://`, `dbfs:/`) or `source_mount` entries prints
-    non-empty Spark configuration JSON, whereas `{}` signals that zero
+    `gcp-spark-utils-mapper-cli --mapping_file=mappings/fs-mappings.json`
+    (accepts flags only—no positional path argument). A valid populated file
+    with URI schemes (`abfss://`, `s3://`, `dbfs:/`) or `source_mount` entries
+    prints non-empty Spark configuration JSON, whereas `{}` signals that zero
     ViewFS/RouterFS mappings were parsed (for example, an empty or wrong-schema
     file—re-check the nested `<region>/<workspace>/filesystem_mappings`
-    structure; never inspect `gcp_utils` site-packages or run `--help` discovery
-    probes).
+    structure; never inspect `gcp_spark_utils` site-packages or run `--help`
+    discovery probes).
 2.  **Select the BigQuery Ingestion Pattern**:
 
     *   **Option A [for one time loads] — Native BigQuery `LOAD DATA INTO`**:

@@ -32,7 +32,12 @@ read and follow the instructions in
 
 ## Operational Rules
 
-Read `../gcp-da-migration/references/warning_propagation.md`.
+*   Read `../gcp-da-migration/references/warning_propagation.md`.
+*   While running this skill, read only the workspace files that the SQL
+    references, the caller passes, or these instructions name, including files
+    that a skill or reference they send you to tells you to read (a targeted
+    search for such a file is fine). Don't sweep the workspace (`find .`,
+    `ls -R`) or open other notes, docs, archives, or `source/` dumps.
 
 ## Execution Context
 
@@ -40,8 +45,11 @@ This skill should be executed by the calling agent or a specialized subagent.
 
 ## Dependencies
 
-*   `gcp-am-map-tables` (for table name, schema, and catalog resolution via
-    `gcp-dama-tablemap`)
+*   `gcp-am-map-tables` (only to build `mappings/{technology}/` when Step 2
+    finds it missing, to pick a namespace when `get` lists several, to resolve
+    repeated `targetName`s, or when `gcp-dama-tablemap` fails with an error
+    other than `command not found` or `No mapping found`, which Step 2 handles;
+    Step 2 gives the `find` and `get` calls)
 
 ## Inputs
 
@@ -55,8 +63,11 @@ This skill should be executed by the calling agent or a specialized subagent.
 *   **ANSI Mode (`ansi_enabled`, `spark_sql` Only)**: Optional boolean flag
     indicating whether the source Databricks environment operates in ANSI mode
     (`spark.sql.ansi.enabled = true` vs `false`). If omitted for `spark_sql`,
-    determine using the 4-tier precedence rule in `databricks-tools` (§4
-    Determining ANSI Mode).
+    determine it with the 4-tier precedence rule in `databricks-tools` (§4
+    Determining ANSI Mode) only when the target is BigQuery and the SQL, or a
+    generated-column expression you translate for it, uses a construct listed
+    under "ANSI Mode & `try_*` Scoping" in `references/dialect_spark_sql.md`;
+    otherwise leave it unset, because the translation doesn't depend on it.
 
 ## Instructions
 

@@ -18,7 +18,10 @@ on:
   push:
     tags:
       - "gcp-spark-utils-v*"
-      - "gcp-dama-tools-v*"
+      # Disabled: gcp-dama-tools requires dbx-dumper. Re-enable this tag only
+      # once the dbx-dumper version that gcp-dama-tools requires is live on
+      # PyPI under the project's publisher, not merely tagged or staged.
+      # - "gcp-dama-tools-v*"
       - "dbx-dumper-v*"
 
 permissions: {}
@@ -56,10 +59,10 @@ jobs:
             gcp-spark-utils-v*)
               PKG_NAME="gcp-spark-utils"
               PKG_NORM="gcp_spark_utils"
-              PKG_DIR="gcp_utils"
+              PKG_DIR="gcp_spark_utils"
               PKG_VER="${TAG_NAME#gcp-spark-utils-v}"
-              IMPORT_NAME="gcp_utils"
-              CLI_CMD="gcp-utils --help"
+              IMPORT_NAME="gcp_spark_utils"
+              CLI_CMD="gcp-spark-utils --help"
               ;;
             gcp-dama-tools-v*)
               PKG_NAME="gcp-dama-tools"

@@ -64,15 +64,28 @@ This skill should be executed by the calling agent or a specialized subagent.
         bucket so it is accessible from code running on Managed Spark (or offer
         to upload it to a bucket on their behalf).
 
-2.  **Generate Configuration (`gcp-utils-mapper-cli`)**:
+2.  **Generate Configuration (`gcp-spark-utils-mapper-cli`)**:
 
-    *   Verify the CLI options with `gcp-utils-mapper-cli --help`. If
-        `gcp-utils-mapper-cli` returns `command not found`, follow the
+    *   Verify the CLI options with `gcp-spark-utils-mapper-cli --help`. If
+        `gcp-spark-utils-mapper-cli` returns `command not found`, follow the
         `## Tool Bootstrap` instructions in `gcp-da-migration-doctor` to install
         the migration CLIs (or run `gcp-da-migration-doctor` to diagnose missing
         prerequisites).
-    *   Run `gcp-utils-mapper-cli` to generate the configuration from
+    *   Run `gcp-spark-utils-mapper-cli` to generate the configuration from
         `fs-mappings.json` in the desired output format (`json` or `conf`).
+    *   Pass `--noenable_fallbacks` unless the user asks for
+        `--enable_fallbacks`. Fallbacks send paths that no mapping covers to the
+        local disk of the Spark driver and executors instead of failing, and
+        earlier `gcp-spark-utils` releases turn them on by default.
+    *   The CLI fails with a usage error if a mapping cannot be expressed safely
+        in Hadoop/Spark configuration: an unsupported `source_uri` scheme such
+        as `file:/` (Spark routing accepts only `abfs`, `abfss`, `adl`, `dbfs`,
+        `s3`, `wasb`, and `wasbs`), a `source_mount` that is not a `/mnt/<name>`
+        path of plain segments, or any mapping value containing `${`, a
+        backslash, or a control character. Do **not** edit `fs-mappings.json` in
+        place (which can break runtime `dbutils.fs` lookups); instead pass a
+        filtered copy of `fs-mappings.json` omitting the incompatible mappings,
+        and tell the user which paths Spark will not route.
     *   Write the resulting `spark-fs-mappings.json` or `spark-fs-mappings.conf`
         to the project root directory.
 

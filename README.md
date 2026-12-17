@@ -141,7 +141,7 @@ This repository includes **3** first-party Apache-2.0 Python packages under
 
 | Package | Directory | Purpose |
 | :-- | :-- | :-- |
-| **`gcp-spark-utils`** | `packages/gcp_utils/` | Databricks `dbutils` emulation layer (`fs`, `widgets`, `notebook`, `jobs.taskValues`, `secrets`), URI mapping (`GcpUtilsMapper`), and Secret Manager integration for PySpark on Google Cloud. |
+| **`gcp-spark-utils`** | `packages/gcp_spark_utils/` | Databricks `dbutils` emulation layer (`fs`, `widgets`, `notebook`, `jobs.taskValues`, `secrets`), URI mapping (`GcpUtilsMapper`), and Secret Manager integration for PySpark on Google Cloud. |
 | **`gcp-dama-tools`** | `packages/gcp_dama_tools/` | Shared migration CLIs for Action Ledger tracking, metadata validation, table mapping (`tables.yaml`), Databricks/Unity Catalog and code-only lineage analysis, DAG skeleton generation, and cross-environment validation. |
 | **`dbx-dumper`** | `packages/dbx_dumper/` | Standalone local extractor for Databricks account topology, workspace notebooks and scripts, Unity Catalog and Hive Metastore metadata, and job lineage. |
 
@@ -166,6 +166,36 @@ Eligibility for the
 is determined by the
 [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules).
 
+### Operating assumptions
+
+The security of these skills and packages depends on the following operating
+assumptions:
+
+-   **Credentials are the security boundary.** Approval steps and safety rules
+    in the skills are instructions to your coding agent, not enforced security
+    controls. The agent can skip them, or follow instructions hidden in the code
+    and metadata that it reads. Keep your agent's command approval enabled, and
+    give the agent workstation credentials only for dedicated development and
+    pre-production Databricks, Snowflake, and Google Cloud environments. Promote
+    generated artifacts to production through human-reviewed pull requests and
+    your own CI/CD pipelines.
+-   **Production discovery runs separately from the agent.** The Databricks
+    discovery workflow currently runs `dbx-dump` from the agent session against
+    the environment that you select, which is often your production account
+    accessed with Databricks admin credentials. To keep production credentials
+    away from the agent, have a Databricks administrator run `dbx-dump` against
+    production outside the agent session, review the output, and then copy it
+    into the migration project. A dedicated administrator-run discovery workflow
+    is planned.
+-   **Validation uses non-production test data.** Validate against synthetic
+    data from the `gcp-am-prepare-test-data` skill or against isolated
+    non-production copies, not against production or regulated data. In the
+    `gcp-bqms-validation` configuration, set a short `resultTtlHours` value (for
+    example, `resultTtlHours: 24`) so that per-run comparison and mismatch
+    tables in BigQuery, which can contain sampled rows, expire automatically.
+    This setting doesn't delete files staged in Cloud Storage or local
+    validation output directories, so remove those separately.
+
 ## Support
 
 See the [Support Policy](SUPPORT.md) for details on community support versus
@@ -177,8 +207,9 @@ For product support, please see support.google.com.
 
 ## Contributing and Community
 
--   Review the [Contribution Guide](CONTRIBUTING.md) before submitting pull
-    requests.
+-   This repository is not currently accepting external pull requests. See the
+    [Contribution Guide](CONTRIBUTING.md) to report bugs, request features, or
+    ask questions through GitHub Issues.
 -   Participation in this project is governed by our
     [Code of Conduct](CODE_OF_CONDUCT.md).
 

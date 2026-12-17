@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Command-line entry point: `gcp-utils <command> ...`.
+"""Command-line entry point: `gcp-spark-utils <command> ...`.
 
-Uses only the Python standard library so `gcp-utils bundle-zip` works without
+Uses only the Python standard library so `gcp-spark-utils bundle-zip` works
+without
 installing the optional `[cli]` extra (`absl-py`).
 """
 
@@ -30,7 +31,7 @@ import zipfile
 
 # Earliest ZIP timestamp (1980-01-01) so consecutive builds are byte-identical.
 _ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
-_DEFAULT_OUTPUT = 'gcp_utils.zip'
+_DEFAULT_OUTPUT = 'gcp_spark_utils.zip'
 
 
 def build_bundle_zip(
@@ -38,13 +39,13 @@ def build_bundle_zip(
     *,
     package_dir: pathlib.Path | None = None,
 ) -> tuple[str, ...]:
-  """Builds a deterministic `gcp_utils.zip` archive for Dataproc `--py-files`.
+  """Builds a deterministic `gcp_spark_utils.zip` archive for Dataproc `--py-files`.
 
   Args:
     output_path: Destination file path for the generated ZIP archive.
-    package_dir: Directory containing `gcp_utils` Python modules. When `None`,
-      uses the directory holding this module without resolving symlinks so
-      packaged and installed directories stay self-contained.
+    package_dir: Directory containing `gcp_spark_utils` Python modules. When
+      `None`, uses the directory holding this module without resolving symlinks
+      so packaged and installed directories stay self-contained.
 
   Returns:
     Sorted tuple of archive member paths written to `output_path`.
@@ -72,20 +73,22 @@ def build_bundle_zip(
       continue
     if module_path.name.endswith('_test.py') or module_path.name == 'setup.py':
       continue
-    entries[f'gcp_utils/{module_path.name}'] = module_path.read_bytes()
+    entries[f'gcp_spark_utils/{module_path.name}'] = module_path.read_bytes()
 
-  if 'gcp_utils/zip_sitecustomize.py' not in entries:
+  if 'gcp_spark_utils/zip_sitecustomize.py' not in entries:
     raise FileNotFoundError(
         f'Package directory is missing zip_sitecustomize.py: {pkg_dir}'
     )
-  entries['sitecustomize.py'] = entries['gcp_utils/zip_sitecustomize.py']
+  entries['sitecustomize.py'] = entries['gcp_spark_utils/zip_sitecustomize.py']
 
   ordered_names = tuple(sorted(entries))
   output_path.parent.mkdir(parents=True, exist_ok=True)
   tmp_path: pathlib.Path | None = None
   try:
     for _ in range(16):
-      candidate = output_path.parent / f'.gcp_utils_{os.urandom(8).hex()}.zip'
+      candidate = (
+          output_path.parent / f'.gcp_spark_utils_{os.urandom(8).hex()}.zip'
+      )
       try:
         with open(candidate, 'xb') as raw_file:
           tmp_path = candidate
@@ -115,12 +118,12 @@ def build_bundle_zip(
 
 
 def build_parser() -> argparse.ArgumentParser:
-  """Builds the `gcp-utils` command-line argument parser."""
-  parser = argparse.ArgumentParser(prog='gcp-utils')
+  """Builds the `gcp-spark-utils` command-line argument parser."""
+  parser = argparse.ArgumentParser(prog='gcp-spark-utils')
   commands = parser.add_subparsers(dest='command', required=True)
   bundle_parser = commands.add_parser(
       'bundle-zip',
-      help='Build a deterministic gcp_utils.zip for Dataproc --py-files.',
+      help='Build a deterministic gcp_spark_utils.zip for Dataproc --py-files.',
   )
   bundle_parser.add_argument(
       '--output',
@@ -131,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def entrypoint(argv: Sequence[str] | None = None) -> int:
-  """Runs the `gcp-utils` CLI and returns the process exit code.
+  """Runs the `gcp-spark-utils` CLI and returns the process exit code.
 
   Args:
     argv: Command-line arguments excluding program name; uses `sys.argv[1:]`
@@ -153,7 +156,7 @@ def entrypoint(argv: Sequence[str] | None = None) -> int:
         )
       build_bundle_zip(pathlib.Path(raw_output))
   except (ValueError, OSError) as err:
-    print(f'gcp-utils: error: {err}', file=sys.stderr)
+    print(f'gcp-spark-utils: error: {err}', file=sys.stderr)
     return 1
   return 0
 

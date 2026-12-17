@@ -315,8 +315,8 @@ check_migration_cli_tools() {
     gcp-dama-validate-metadata \
     gcp-dama-validate-gcp-metadata \
     gcp-dama-code-lineage \
-    gcp-utils \
-    gcp-utils-mapper-cli; do
+    gcp-spark-utils \
+    gcp-spark-utils-mapper-cli; do
     if [[ "$tool" == "gcp-dama-tablemap" && -n "$tablemap_override" ]]; then
       if [[ -f "$tablemap_override" && -x "$tablemap_override" ]]; then
         found_tools+=("$tool")
@@ -325,7 +325,7 @@ check_migration_cli_tools() {
         tablemap_override_note=" Configured gcp-dama-tablemap override at '${tablemap_override}' is not an executable file."
       fi
     elif command -v "$tool" >/dev/null 2>&1; then
-      if [[ "$tool" == "gcp-utils-mapper-cli" ]]; then
+      if [[ "$tool" == "gcp-spark-utils-mapper-cli" ]]; then
         # absl.app exits 1 on --help; --only_check_flags verifies [cli] (absl) and exits 0.
         if "$tool" --only_check_flags >/dev/null 2>&1; then
           found_tools+=("$tool")
@@ -754,6 +754,9 @@ generate_stderr_output() {
 
   local count=${#CHECK_NAMES[@]}
   for (( i=0; i<count; i++ )); do
+    if [[ $i -gt 0 ]]; then
+      echo >&2
+    fi
     local name="${CHECK_NAMES[i]}"
     local st="${CHECK_STATUSES[i]}"
     local det="${CHECK_DETAILS[i]}"

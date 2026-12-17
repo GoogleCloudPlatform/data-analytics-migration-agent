@@ -29,7 +29,7 @@ dependencies.
 Dataproc Serverless allows passing additional Python files/archives via the
 `python_file_uris` (Airflow) or `--py-files` (gcloud CLI) arguments.
 
-To provide a custom package (like `gcp_utils`):
+To provide a custom package (like `gcp_spark_utils`):
 
 1.  **Build the `.zip` archive**: Do NOT pass a wheel (`.whl`) via `--py-files`
     if you encounter import issues. Instead, pass a `.zip` archive containing
@@ -37,14 +37,14 @@ To provide a custom package (like `gcp_utils`):
     `sitecustomize.py`, migrated scripts fail with
     `NameError: name 'dbutils' is not defined`).
 
-    *   For `gcp_utils`, generate a deterministic `gcp_utils.zip` archive
-        directly from the installed `gcp-spark-utils` package:
+    *   For `gcp_spark_utils`, generate a deterministic `gcp_spark_utils.zip`
+        archive directly from the installed `gcp-spark-utils` package:
 
         ```bash
-        gcp-utils bundle-zip --output gcp_utils.zip
+        gcp-spark-utils bundle-zip --output gcp_spark_utils.zip
         ```
 
-        If `gcp-utils` returns `command not found`, follow the
+        If `gcp-spark-utils` returns `command not found`, follow the
         `## Tool Bootstrap` instructions in `gcp-da-migration-doctor` to install
         the migration CLIs (or run `gcp-da-migration-doctor` to diagnose missing
         prerequisites).
@@ -53,40 +53,39 @@ To provide a custom package (like `gcp_utils`):
 
         ```
         sitecustomize.py
-        gcp_utils/__init__.py
-        gcp_utils/api.py
-        gcp_utils/dbutils.py
-        gcp_utils/fs.py
-        gcp_utils/secrets.py
-        gcp_utils/mapper.py
+        gcp_spark_utils/__init__.py
+        gcp_spark_utils/api.py
+        gcp_spark_utils/dbutils.py
+        gcp_spark_utils/fs.py
+        gcp_spark_utils/secrets.py
+        gcp_spark_utils/mapper.py
         ...
         ```
 
-    *   For other custom local Python packages (outside `gcp_utils`), zip the
-        package directory itself (ensuring every package directory contains an
-        `__init__.py` file). On systems with zeroed or pre-1980 timestamps, pass
-        `strict_timestamps=False` to `zipfile.ZipFile` when packaging from
+    *   For other custom local Python packages (outside `gcp_spark_utils`), zip
+        the package directory itself (ensuring every package directory contains
+        an `__init__.py` file). On systems with zeroed or pre-1980 timestamps,
+        pass `strict_timestamps=False` to `zipfile.ZipFile` when packaging from
         Python.
+
 2.  **Upload the Zip to GCS**:
 
     ```bash
-    gcloud storage cp gcp_utils.zip gs://<your-bucket>/migration/gcp_utils.zip
+    gcloud storage cp gcp_spark_utils.zip gs://<your-bucket>/migration/gcp_spark_utils.zip
     ```
 
 3.  **Reference the Zip and Child Scripts in the Job Configuration**, and set
-    `GCP_UTILS_AUTO_INIT=1` for the driver and the executors. Runtime images
-    that preinstall `gcp-spark-utils` may turn its startup hooks off with
-    `GCP_UTILS_AUTO_INIT=0`, which also disables the `sitecustomize.py` in the
-    zip:
+    `GCP_SPARK_UTILS_AUTO_INIT=1` for the driver and the executors. Without it,
+    the `sitecustomize.py` in the zip doesn't define `dbutils`:
 
     *   **gcloud CLI**:
 
         ```bash
         gcloud dataproc batches submit pyspark gs://<bucket>/code/controller.py \
             --version=2.3 \
-            --py-files gs://<bucket>/migration/gcp_utils.zip,gs://<bucket>/code/helper.py \
+            --py-files gs://<bucket>/migration/gcp_spark_utils.zip,gs://<bucket>/code/helper.py \
             --files gs://<bucket>/fs-mappings.json \
-            --properties=spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT=1,spark.executorEnv.GCP_UTILS_AUTO_INIT=1 \
+            --properties=spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT=1,spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT=1 \
             ...
         ```
 
@@ -94,7 +93,7 @@ To provide a custom package (like `gcp_utils`):
         specify the package zip and all child scripts (invoked via
         `dbutils.notebook.run()`) in `python_file_uris`, and configure
         `fs-mappings.json` via
-        `runtime_config.properties["spark.dataproc.driverEnv.GCP_UTILS_FS_MAPPINGS_URI"]`
+        `runtime_config.properties["spark.dataproc.driverEnv.GCP_SPARK_UTILS_FS_MAPPINGS_URI"]`
         (or stage it into the working directory via `file_uris`):
 
         ```python
@@ -104,10 +103,10 @@ To provide a custom package (like `gcp_utils`):
                 "pyspark_batch": {
                     "main_python_file_uri": "gs://<bucket>/path/to/main.py",
                     "python_file_uris": [
-                        "gs://<bucket>/migration/gcp_utils.zip",
+                        "gs://<bucket>/migration/gcp_spark_utils.zip",
                         "gs://<bucket>/code/helper.py",
                     ],
-                    # Alternative to GCP_UTILS_FS_MAPPINGS_URI below: stage
+                    # Alternative to GCP_SPARK_UTILS_FS_MAPPINGS_URI below: stage
                     # fs-mappings.json into the working directory via file_uris:
                     # "file_uris": [
                     #     "gs://<bucket>/fs-mappings.json",
@@ -116,9 +115,9 @@ To provide a custom package (like `gcp_utils`):
                 "runtime_config": {
                     "version": "2.3",
                     "properties": {
-                        "spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT": "1",
-                        "spark.executorEnv.GCP_UTILS_AUTO_INIT": "1",
-                        "spark.dataproc.driverEnv.GCP_UTILS_FS_MAPPINGS_URI": (
+                        "spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT": "1",
+                        "spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT": "1",
+                        "spark.dataproc.driverEnv.GCP_SPARK_UTILS_FS_MAPPINGS_URI": (
                             "gs://<bucket>/fs-mappings.json"
                         ),
                     },
@@ -146,7 +145,7 @@ If your custom library depends on external libraries (e.g., `fsspec`, `gcsfs`,
 
         ```bash
         pip install -t deps_folder -r requirements.txt
-        # Copy gcp_utils into the deps_folder if needed, or zip them separately
+        # Copy gcp_spark_utils into the deps_folder if needed, or zip them separately
         cd deps_folder && zip -r ../gcp_deps.zip .
         ```
 

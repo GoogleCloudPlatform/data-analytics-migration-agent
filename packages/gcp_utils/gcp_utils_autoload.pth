@@ -1,1 +1,0 @@
-import os; os.environ.get("GCP_UTILS_AUTO_INIT", "1").strip().lower() not in ("0", "false", "no", "off") and exec("try:\n import gcp_utils.dbutils as _d; _d.install_builtins()\nexcept Exception:\n pass\n", {})

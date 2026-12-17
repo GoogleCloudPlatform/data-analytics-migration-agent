@@ -24,13 +24,8 @@ from typing import Any
 import fsspec
 
 _MAX_TASK_VALUE_BYTES: int = 48 * 1024  # 48 KiB limit per Databricks spec
-_SUPPORTED_URI_SCHEMES: tuple[str, ...] = (
-    "gs://",
-    "memory://",
-    "file://",
-    "s3://",
-    "abfss://",
-)
+# `memory://` stays inside the process; it serves tests and local runs.
+_SUPPORTED_URI_SCHEMES: frozenset[str] = frozenset({"gs", "memory"})
 _ENV_TASK_VALUES_BUCKET: str = "TASK_VALUES_BUCKET"
 _ENV_MIGRATION_STATE_BUCKET: str = "MIGRATION_STATE_BUCKET"
 _ENV_DAG_ID: str = "AIRFLOW_CTX_DAG_ID"
@@ -40,11 +35,45 @@ _DEFAULT: object = object()
 
 
 def _normalize_bucket_uri(bucket: str) -> str:
-  """Normalizes a bucket name or URI, defaulting to gs:// if scheme is missing."""
-  clean_bucket = bucket.rstrip("/")
-  if clean_bucket.startswith(_SUPPORTED_URI_SCHEMES):
-    return clean_bucket
-  return f"gs://{clean_bucket}"
+  """Normalizes a bucket name or URI, defaulting to gs:// if scheme is missing.
+
+  Args:
+    bucket: A bucket name, or a `gs://` or `memory://` base URI.
+
+  Returns:
+    The base URI without a trailing '/'. A bare `memory://` stays as is and
+    stands for the root of the in-process store.
+
+  Raises:
+    ValueError: If `bucket` uses another URI scheme, names no `gs://` bucket,
+      contains `::` (compound fsspec URI chaining), or has a path segment that
+      starts with '.'.
+  """
+  if "::" in bucket:
+    raise ValueError(
+        "Compound fsspec URI chaining (::) is not allowed in the task values"
+        f" base URI: {bucket!r}"
+    )
+  scheme, separator, base_path = bucket.partition("://")
+  if not separator:
+    scheme, base_path = "gs", bucket
+  elif scheme not in _SUPPORTED_URI_SCHEMES:
+    raise ValueError(
+        f"Unsupported URI scheme {scheme!r} for task values; use gs:// or"
+        f" memory://, got: {bucket!r}"
+    )
+  # Strip slashes only after the scheme, so `memory://` keeps its `://`.
+  base_path = base_path.rstrip("/")
+  if scheme == "gs" and not base_path:
+    raise ValueError(
+        f"Task values base URI must name a bucket, got: {bucket!r}"
+    )
+  if any(segment.startswith(".") for segment in base_path.split("/")):
+    raise ValueError(
+        "Task values base URI must not have a path segment that starts with"
+        f" '.', got: {bucket!r}"
+    )
+  return f"{scheme}://{base_path}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,8 +96,9 @@ class _JobRunContext:
 
     Raises:
       ValueError: If `dag_id`, `run_id`, `task_key` or `key` is not a single
-        path segment (see `_validate_path_segment`), or if the built path
-        escapes the base URI.
+        path segment (see `_validate_path_segment`), if the bucket URI is not
+        allowed (see `_normalize_bucket_uri`), or if the built path escapes the
+        base URI.
     """
     for name, value in (
         ("dag_id", self.dag_id),
@@ -82,7 +112,7 @@ class _JobRunContext:
         self.dag_id, self.run_id, "task_values", task_key, f"{key}.json"
     )
     _, base_rest = base_uri.split("://", 1)
-    # Strip leading slashes so normpath keeps one root for e.g. file:///tmp.
+    # Strip leading slashes so normpath keeps one root for e.g. memory:///tmp.
     base_rest = base_rest.lstrip("/")
     norm_base = posixpath.normpath(f"/{base_rest}").rstrip("/")
     norm_full = posixpath.normpath(f"/{base_rest}/{subpath}")
@@ -108,10 +138,13 @@ def _validate_path_segment(value: object, name: str) -> None:
   """Validates that an argument is a non-empty string usable as one segment."""
   if not isinstance(value, str) or not value:
     raise ValueError(f"{name} must be a non-empty string, got: {value!r}")
-  if value in (".", "..") or "/" in value or "\\" in value:
+  # fsspec reads `::` as compound URI chaining and drops what follows it.
+  if value.startswith(".") or any(
+      forbidden in value for forbidden in ("/", "\\", "::")
+  ):
     raise ValueError(
-        f"{name} must be a single path segment without '/', '\\', or a"
-        f" '.'/'..' value, got: {value!r}"
+        f"{name} must be a single path segment without '/', '\\' or '::'"
+        f" that doesn't start with '.', got: {value!r}"
     )
 
 
@@ -147,8 +180,9 @@ def _read_task_value(
 ) -> Any:
   """Reads and deserializes a task value JSON payload from storage."""
   try:
-    with fsspec.open(path, "r", encoding="utf-8") as f:
-      content = f.read()
+    with fsspec.open(path, "rb") as f:
+      # Read one byte past the limit to detect oversized payloads.
+      payload = f.read(_MAX_TASK_VALUE_BYTES + 1)
   except OSError as e:
     if default is not _DEFAULT:
       return default
@@ -156,9 +190,17 @@ def _read_task_value(
         f"Task value '{key}' from task '{task_key}' not found at '{path}': {e}"
     ) from e
 
+  if len(payload) > _MAX_TASK_VALUE_BYTES:
+    if default is not _DEFAULT:
+      return default
+    raise ValueError(
+        f"Task value '{key}' from task '{task_key}' at '{path}' exceeds the"
+        f" maximum allowed size of {_MAX_TASK_VALUE_BYTES} bytes."
+    )
+
   try:
-    return json.loads(content)
-  except (json.JSONDecodeError, ValueError) as e:
+    return json.loads(payload.decode("utf-8"))
+  except ValueError as e:  # Includes JSONDecodeError and UnicodeDecodeError.
     if default is not _DEFAULT:
       return default
     raise ValueError(
@@ -208,7 +250,8 @@ class GcpUtilsTaskValues:
     environment variables during method invocations.
 
     Args:
-      bucket: GCS bucket or base URI for storing task values.
+      bucket: GCS bucket name or `gs://` base URI for storing task values
+        (`memory://` keeps them in the process).
       dag_id: Airflow DAG identifier.
       run_id: Airflow execution Run ID.
       task_id: Airflow task identifier.
@@ -293,8 +336,9 @@ class GcpUtilsTaskValues:
       value: JSON-serializable value to persist.
 
     Raises:
-      ValueError: If key or a context id is not a single path segment, value is
-        not JSON-serializable, or payload exceeds 48 KiB.
+      ValueError: If key or a context id is not a single path segment, the
+        bucket URI is not allowed, value is not JSON-serializable, or payload
+        exceeds 48 KiB.
       RuntimeError: If running in an incomplete or missing Airflow execution
         context.
     """
@@ -332,7 +376,8 @@ class GcpUtilsTaskValues:
 
     Raises:
       ValueError: If taskKey, key or a context id is not a single path
-        segment, or stored task value is corrupt.
+        segment, the bucket URI is not allowed, or the stored task value is
+        corrupt or larger than 48 KiB.
       KeyError: If the task value does not exist and no default is provided.
       RuntimeError: If executed outside a job context and neither debugValue nor
         default is provided.

@@ -149,7 +149,7 @@ All relative paths below are relative to the migration project root directory
 
             *   Used for remote PySpark tasks where code calls
                 `dbutils.jobs.taskValues.set()` / `get()` using the
-                `gcp_utils.jobs` emulation layer backed by GCS.
+                `gcp_spark_utils.jobs` emulation layer backed by GCS.
             *   **Environment Variable Injection:** On Dataproc Serverless
                 (`DataprocCreateBatchOperator`), inject Airflow context
                 variables into the Spark driver environment via
@@ -160,8 +160,8 @@ All relative paths below are relative to the migration project root directory
                 "runtime_config": {
                     "version": "2.3",
                     "properties": {
-                        "spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT": "1",
-                        "spark.executorEnv.GCP_UTILS_AUTO_INIT": "1",
+                        "spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT": "1",
+                        "spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT": "1",
                         "spark.dataproc.driverEnv.AIRFLOW_CTX_DAG_ID": "{{ dag.dag_id }}",
                         "spark.dataproc.driverEnv.AIRFLOW_CTX_RUN_ID": "{{ run_id }}",
                         "spark.dataproc.driverEnv.AIRFLOW_CTX_TASK_ID": "{{ task.task_id }}",
@@ -425,12 +425,13 @@ All relative paths below are relative to the migration project root directory
     *   **Runtime & Delta Lake Configuration for Dataproc Serverless:** When
         generating `DataprocCreateBatchOperator` for PySpark tasks, set
         `runtime_config["version"] = "2.3"`. If the task's script uses
-        `dbutils`, set `"spark.dataproc.driverEnv.GCP_UTILS_AUTO_INIT": "1"` and
-        `"spark.executorEnv.GCP_UTILS_AUTO_INIT": "1"` in
-        `runtime_config.properties`, because runtime images that preinstall
-        `gcp-spark-utils` may turn its startup hooks off. If the task uses
-        `gcp_utils` filesystem mappings (`dbutils.fs`), set
-        `"spark.dataproc.driverEnv.GCP_UTILS_FS_MAPPINGS_URI":
+        `dbutils`, set
+        `"spark.dataproc.driverEnv.GCP_SPARK_UTILS_AUTO_INIT": "1"` and
+        `"spark.executorEnv.GCP_SPARK_UTILS_AUTO_INIT": "1"` in
+        `runtime_config.properties`, because the startup hooks of
+        `gcp-spark-utils` define `dbutils` only when it is set. If the task uses
+        `gcp_spark_utils` filesystem mappings (`dbutils.fs`), set
+        `"spark.dataproc.driverEnv.GCP_SPARK_UTILS_FS_MAPPINGS_URI":
         "<fs_mappings_gcs_uri>"` in `runtime_config.properties` (or stage
         `fs-mappings.json` via `pyspark_batch["file_uris"]`) so translated
         scripts do not hardcode environment-specific bucket URIs. If the task

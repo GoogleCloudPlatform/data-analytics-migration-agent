@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Chaining `sitecustomize.py` payload placed at the root of `gcp_utils.zip`."""
+"""Chaining `sitecustomize.py` payload placed at the root of `gcp_spark_utils.zip`."""
 
 import importlib
 import importlib.machinery
@@ -20,10 +20,10 @@ import importlib.util
 import os
 import sys
 
-_DISABLED_VALUES: frozenset[str] = frozenset({'0', 'false', 'no', 'off'})
+_ENABLED_VALUES: frozenset[str] = frozenset({'1', 'true', 'yes', 'on'})
 # Origins of `sitecustomize` modules that are running, shared by every copy of
 # this payload in the process, so chained hooks never run twice.
-_ACTIVE_CHAIN_ATTR = '_gcp_utils_active_sitecustomize_origins'
+_ACTIVE_CHAIN_ATTR = '_gcp_spark_utils_active_sitecustomize_origins'
 
 
 def _normalize_origin(path: str | None) -> str | None:
@@ -76,14 +76,21 @@ def _chain_downstream_sitecustomize() -> None:
 
 
 def _bootstrap() -> None:
-  """Chains downstream `sitecustomize` and installs lazy `builtins.dbutils`."""
+  """Chains downstream `sitecustomize`, then installs `builtins.dbutils`.
+
+  The lazy `builtins.dbutils` proxy is installed only when
+  `GCP_SPARK_UTILS_AUTO_INIT` opts in, so the hook changes nothing in
+  processes that didn't ask for it.
+  """
   try:
     _chain_downstream_sitecustomize()
   finally:
     try:
-      raw_value = os.environ.get('GCP_UTILS_AUTO_INIT', '1').strip().lower()
-      if raw_value not in _DISABLED_VALUES:
-        importlib.import_module('gcp_utils.dbutils').install_builtins()
+      raw_value = (
+          os.environ.get('GCP_SPARK_UTILS_AUTO_INIT', '').strip().lower()
+      )
+      if raw_value in _ENABLED_VALUES:
+        importlib.import_module('gcp_spark_utils.dbutils').install_builtins()
     except Exception:  # pylint: disable=broad-exception-caught
       pass
 

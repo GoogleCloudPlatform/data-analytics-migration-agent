@@ -16,6 +16,7 @@
 
 import collections
 import logging
+import re
 from typing import Any
 import urllib.parse
 
@@ -31,25 +32,75 @@ _VIEWFS_FALLBACK_CONFIG = {
 }
 
 _ROUTERFS_MAP_PREFIX = 'spark.hadoop.routerfs.mapping'
+_MOUNT_POINT_RE = re.compile(r'/mnt(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+')
+# Hadoop expands `${...}` in configuration values, and a Java properties file
+# treats `\` as an escape and CR or LF as the end of an entry.
+_UNSAFE_CONF_VALUE_RE = re.compile(r'[\x00-\x1f\x7f\\]|\$\{')
+
+
+def _validate_hadoop_conf_inputs(mapping: mapper.FilesystemMapping) -> None:
+  """Checks mapping fields before they become Hadoop configuration keys.
+
+  Args:
+    mapping: The filesystem mapping to check.
+
+  Raises:
+    ValueError: If a field holds a control character, a backslash or `${`, if
+      `source_mount` isn't a `/mnt/...` path of plain segments, or if RouterFS
+      can't route the `source_uri` scheme.
+  """
+  for field_name, value in (
+      ('source_mount', mapping.source_mount),
+      ('source_uri', mapping.source_uri),
+      ('gcp_uri', mapping.gcp_uri),
+  ):
+    if _UNSAFE_CONF_VALUE_RE.search(value):
+      raise ValueError(
+          f'Mapping {field_name} {value!r} contains a control character, a'
+          " backslash or '${', which Spark configuration doesn't allow."
+      )
+  if mapping.source_mount and not _MOUNT_POINT_RE.fullmatch(
+      mapping.source_mount
+  ):
+    raise ValueError(
+        f'Mapping source_mount {mapping.source_mount!r} must be /mnt/<name>'
+        " with segments of letters, digits, '.', '_' or '-', no segment"
+        " starting with '.', and no trailing '/'."
+    )
+  scheme = urllib.parse.urlparse(mapping.source_uri).scheme
+  if scheme and scheme not in mapper.ROUTERFS_SOURCE_URI_SCHEMES:
+    raise ValueError(
+        f'Mapping source_uri {mapping.source_uri!r} uses the {scheme!r}'
+        ' scheme, which Spark configuration can only route for'
+        f' {", ".join(sorted(mapper.ROUTERFS_SOURCE_URI_SCHEMES))}.'
+    )
 
 
 def generate_spark_configs(
     mapper_instance: mapper.GcpUtilsMapper,
-    enable_fallback_mappings: bool = True,
+    enable_fallback_mappings: bool = False,
 ) -> dict[str, str]:
   """Generates Spark properties for ViewFS and RouterFileSystem.
 
   Args:
       mapper_instance: An instance of GcpUtilsMapper holding the mappings.
-      enable_fallback_mappings: Whether to insert generic catch-all fallbacks.
+      enable_fallback_mappings: Whether to add catch-all rules that send paths
+        no mapping covers to the local filesystem (`file:///`). Off by default,
+        so such paths fail instead of reading or writing local disk.
 
   Returns:
       A dictionary of configurations ready to be set in Spark.
+
+  Raises:
+      ValueError: If a mapping can't be expressed safely as Spark configuration
+        (see `_validate_hadoop_conf_inputs`).
   """
   configs = {}
   # Trigger lazy auto-loading before reading mappings.
   mapper_instance.ensure_auto_loaded()
   mappings = mapper_instance._mappings  # pylint: disable=protected-access
+  for m in mappings:
+    _validate_hadoop_conf_inputs(m)
   viewfs_mappings = [m for m in mappings if m.source_mount]
   # Keep the last mapping per source URI: lookups let later mappings win ties,
   # while RouterFS would use the lowest index.
@@ -101,7 +152,7 @@ def generate_spark_configs(
 def apply_mappings_to_spark(
     mapper_instance: mapper.GcpUtilsMapper,
     spark: Any,
-    enable_fallback_mappings: bool = True,
+    enable_fallback_mappings: bool = False,
     propagate_to_jvm: bool = True,
 ) -> None:
   """Applies GcpUtilsMapper configurations to a Spark session dynamically.
@@ -111,13 +162,17 @@ def apply_mappings_to_spark(
       spark: The PySpark SparkSession. Typed as `Any` to avoid enforcing a
         strict `pyspark` dependency on environments that only need this
         library's core utilities.
-      enable_fallback_mappings: Whether to insert generic catch-all fallbacks.
+      enable_fallback_mappings: Whether to add catch-all rules that send paths
+        no mapping covers to the local filesystem (`file:///`). Off by default,
+        so such paths fail instead of reading or writing local disk.
       propagate_to_jvm: Whether to attempt applying configurations directly to
         the underlying Hadoop JVM configuration and flushing the fs cache.
 
   Raises:
       TypeError: If the provided spark instance is invalid or mocked
       incorrectly.
+      ValueError: If a mapping can't be expressed safely as Spark configuration
+        (see `_validate_hadoop_conf_inputs`).
   """
   if not hasattr(spark, 'conf'):
     raise TypeError(

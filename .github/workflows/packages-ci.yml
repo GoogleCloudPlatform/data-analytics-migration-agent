@@ -38,10 +38,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - pkg_dir: gcp_utils
+          - pkg_dir: gcp_spark_utils
             pkg_name: gcp-spark-utils
-            import_name: gcp_utils
-            cli_cmd: "gcp-utils --help"
+            import_name: gcp_spark_utils
+            cli_cmd: "gcp-spark-utils --help"
           - pkg_dir: gcp_dama_tools
             pkg_name: gcp-dama-tools
             import_name: gcp_dama_tools
@@ -76,6 +76,7 @@ jobs:
 
       - name: Smoke-test wheel install, import, and CLI
         env:
+          PKG_DIR: ${{ matrix.pkg_dir }}
           IMPORT_NAME: ${{ matrix.import_name }}
           CLI_CMD: ${{ matrix.cli_cmd }}
         run: |
@@ -83,9 +84,18 @@ jobs:
           shopt -s nullglob
           whls=(dist/*.whl)
           test "${#whls[@]}" -eq 1
+          # gcp-dama-tools depends on dbx-dumper; install the wheel built from
+          # this checkout by path, so uv never takes it from PyPI.
+          sibling_whls=()
+          if [[ "${PKG_DIR}" == "gcp_dama_tools" ]]; then
+            rm -rf /tmp/sibling-wheels
+            uv build --wheel --out-dir /tmp/sibling-wheels packages/dbx_dumper
+            sibling_whls=(/tmp/sibling-wheels/*.whl)
+            test "${#sibling_whls[@]}" -eq 1
+          fi
           rm -rf /tmp/smoke-venv
           uv venv /tmp/smoke-venv
-          uv pip install --python /tmp/smoke-venv/bin/python "${whls[0]}"
+          uv pip install --python /tmp/smoke-venv/bin/python "${sibling_whls[@]}" "${whls[0]}"
           /tmp/smoke-venv/bin/python -c "import importlib, os; importlib.import_module(os.environ['IMPORT_NAME'])"
           read -r -a cli_args <<< "${CLI_CMD}"
           "/tmp/smoke-venv/bin/${cli_args[0]}" "${cli_args[@]:1}" >/dev/null

@@ -117,11 +117,11 @@ When the target is BigQuery, apply these rules:
     only for functions whose base form depends on ANSI mode (`/`, `div`, `%`,
     `mod`, `pmod`, `CAST`, `::`, `to_date`, `to_timestamp`, `unix_timestamp`,
     `make_date`, `make_timestamp*`, `make_interval`, `parse_url`, `arr[i]`,
-    `element_at(arr, i)`, and `size(NULL)`). Do **not** wrap always-strict base
-    functions (`parse_json`, `to_number`, `to_binary`, `parse_timestamp`,
-    `url_decode`, `validate_utf8`, `variant_get`, `aes_decrypt`,
-    `zstd_decompress`, `ip_*`, `to_geography`, `to_geometry`, `h3_validate`,
-    `assert_true`, `raise_error`) in `SAFE.`/`SAFE_CAST` when
+    `element_at(arr, i)`, `size(arr)`, and `cardinality(arr)`). Do **not** wrap
+    always-strict base functions (`parse_json`, `to_number`, `to_binary`,
+    `parse_timestamp`, `url_decode`, `validate_utf8`, `variant_get`,
+    `aes_decrypt`, `zstd_decompress`, `ip_*`, `to_geography`, `to_geometry`,
+    `h3_validate`, `assert_true`, `raise_error`) in `SAFE.`/`SAFE_CAST` when
     `ansi_enabled = false`—they error in both modes, and only their `try_*` /
     `h3_try_*` twins return `NULL`. Furthermore, `try_f(arg)` (and `TRY_CAST` /
     `?::`) **only** makes `f`'s own operation (and implicit coercion of `arg`)

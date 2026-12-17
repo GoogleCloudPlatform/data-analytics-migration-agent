@@ -37,16 +37,35 @@ from . import notebook as gcp_notebook
 
 _logger = logging.getLogger(__name__)
 
-ENV_FS_MAPPINGS_URI = 'GCP_UTILS_FS_MAPPINGS_URI'
-SPARK_CONF_FS_MAPPINGS_URI = 'spark.gcp_utils.fs_mappings_uri'
-ENV_REGION = 'GCP_UTILS_REGION'
-SPARK_CONF_REGION = 'spark.gcp_utils.region'
-ENV_WORKSPACE = 'GCP_UTILS_WORKSPACE'
-SPARK_CONF_WORKSPACE = 'spark.gcp_utils.workspace'
+ENV_FS_MAPPINGS_URI = 'GCP_SPARK_UTILS_FS_MAPPINGS_URI'
+SPARK_CONF_FS_MAPPINGS_URI = 'spark.gcp_spark_utils.fs_mappings_uri'
+ENV_REGION = 'GCP_SPARK_UTILS_REGION'
+SPARK_CONF_REGION = 'spark.gcp_spark_utils.region'
+ENV_WORKSPACE = 'GCP_SPARK_UTILS_WORKSPACE'
+SPARK_CONF_WORKSPACE = 'spark.gcp_spark_utils.workspace'
 DEFAULT_FS_MAPPINGS_FILE = 'fs-mappings.json'
 _ALLOWED_URI_SCHEMES = frozenset(
     {'gs', 'gcs', 'file', 'local', 'gfile', 'memory'}
 )
+# Source URI schemes that both `FilesystemMapping` and Spark's RouterFS accept.
+# `file` is excluded: routing it would replace Hadoop's local filesystem.
+ROUTERFS_SOURCE_URI_SCHEMES = frozenset(
+    {'abfs', 'abfss', 'adl', 'dbfs', 's3', 'wasb', 'wasbs'}
+)
+_SOURCE_URI_PREFIXES = (
+    *(
+        f'{scheme}:/' if scheme == 'dbfs' else f'{scheme}://'
+        for scheme in sorted(ROUTERFS_SOURCE_URI_SCHEMES)
+    ),
+    'file:/',
+    '/Volumes/',
+    '/Workspace/',
+)
+_SOURCE_URI_PREFIX_PATTERN = '|'.join(
+    re.escape(prefix) for prefix in _SOURCE_URI_PREFIXES
+)
+_SOURCE_URI_RE = re.compile(f'(?:{_SOURCE_URI_PREFIX_PATTERN}).+')
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 _ModelT = TypeVar('_ModelT', bound=pydantic.BaseModel)
 
@@ -76,6 +95,26 @@ def _validate_mapping_uri(uri: str) -> None:
       )
 
 
+def _validate_dbx_path(path: str) -> None:
+  """Rejects a path to map that has a `..` segment or `::` chaining.
+
+  Args:
+    path: The Databricks path or `gs://` URI to check.
+
+  Raises:
+    ValueError: If a segment of `path` is `..`, with both '/' and backslashes
+      separating segments, or if `path` contains `::` (compound fsspec URI
+      chaining).
+  """
+  if '::' in path:
+    raise ValueError(
+        f'Compound fsspec URI chaining (::) is not allowed in paths: {path}'
+    )
+  # Like `_resolve_local_or_spark_files`, treat backslashes as separators too.
+  if '..' in path.replace('\\', '/').split('/'):
+    raise ValueError(f"Path segment '..' is not allowed in paths: {path}")
+
+
 def _get_spark_conf_value(
     spark: Any, spark_key: str, env_key: str
 ) -> str | None:
@@ -83,7 +122,7 @@ def _get_spark_conf_value(
 
   Args:
     spark: The SparkSession to read, or None to read the active one.
-    spark_key: The `spark.gcp_utils.*` property name.
+    spark_key: The `spark.gcp_spark_utils.*` property name.
     env_key: The environment variable name, also checked as Spark driverEnv.
 
   Returns:
@@ -161,8 +200,8 @@ def resolve_mappings_source(
   """Resolves the mappings JSON source path or URI, or None if unconfigured.
 
   Resolution order:
-  1. `GCP_UTILS_FS_MAPPINGS_URI` environment variable.
-  2. Spark configuration (`spark.gcp_utils.fs_mappings_uri` or driverEnv).
+  1. `GCP_SPARK_UTILS_FS_MAPPINGS_URI` environment variable.
+  2. Spark configuration (`spark.gcp_spark_utils.fs_mappings_uri` or driverEnv).
   3. Explicit `file_path` argument, if provided.
   4. Staged default `fs-mappings.json` in `cwd`, `config/`, or `SparkFiles`.
 
@@ -279,6 +318,14 @@ class FilesystemMapping(pydantic.BaseModel):
   source_mount: str = pydantic.Field(default='')
   description: str = pydantic.Field(default='')
 
+  @pydantic.validator('source_mount', 'source_uri', 'gcp_uri')
+  @classmethod
+  def validate_no_control_characters(cls, v: str) -> str:
+    """Rejects path fields that contain control characters."""
+    if _CONTROL_CHARS_RE.search(v):
+      raise ValueError(f'Path contains a control character: {v!r}')
+    return v
+
   @pydantic.validator('source_mount')
   @classmethod
   def validate_source_mount(cls, v: str) -> str:
@@ -291,11 +338,7 @@ class FilesystemMapping(pydantic.BaseModel):
   @classmethod
   def validate_source_uri(cls, v: str) -> str:
     """Validates the source_uri against the allowed regex pattern."""
-    pattern = (
-        r'(abfss://|abfs://|wasbs://|wasb://|adl://|dbfs:/|s3://|file:/'
-        r'|/Volumes/|/Workspace/).+'
-    )
-    if not re.fullmatch(pattern, v):
+    if not _SOURCE_URI_RE.fullmatch(v):
       raise ValueError(f'Invalid source_uri format: {v}')
     return v
 
@@ -305,6 +348,7 @@ class FilesystemMapping(pydantic.BaseModel):
     """Validates the gcp_uri against the allowed regex pattern."""
     if not re.fullmatch(r'gs://.+', v):
       raise ValueError(f'Invalid gcp_uri format: {v}')
+    _validate_dbx_path(v)
     return v
 
 
@@ -398,7 +442,8 @@ class GcpUtilsMapper:
 
     Resolves against source_mounts and source_uris across all mappings.
     A prefix matches only the exact path or at a '/' boundary, so `/mnt/raw`
-    does not match `/mnt/raw_sensitive/...`.
+    does not match `/mnt/raw_sensitive/...`. A path with a `..` segment or
+    `::` chaining is rejected, also when it starts with `gs://`.
     If multiple mappings match, selects the one with the longest match (with
     later mappings overriding earlier equal-length entries).
 
@@ -409,8 +454,12 @@ class GcpUtilsMapper:
         The mapped GCP URI.
 
     Raises:
-        ValueError: If no mapping is found for the given path.
+        ValueError: If `path` has a `..` segment or `::` chaining, or if no
+          mapping is found for it.
     """
+    # Checked first, so a `gs://` passthrough and the loaded mappings can't
+    # skip it.
+    _validate_dbx_path(path)
     if path.startswith('gs://'):
       return path
 
@@ -445,8 +494,9 @@ def load_mappings_from_file(
   """Loads filesystem mappings from a JSON file into the mapper.
 
   Resolves the mapping file path in priority order from
-  `GCP_UTILS_FS_MAPPINGS_URI`, Spark configuration
-  (`spark.gcp_utils.fs_mappings_uri` or driverEnv), explicit `file_path`, or a
+  `GCP_SPARK_UTILS_FS_MAPPINGS_URI`, Spark configuration
+  (`spark.gcp_spark_utils.fs_mappings_uri` or driverEnv), explicit `file_path`,
+  or a
   staged `fs-mappings.json`. When `file_path` is omitted and no source is
   configured, this function is a no-op.
 

@@ -57,13 +57,13 @@ read and follow the instructions in
 3.  **Dataproc Serverless Batch Submission Rules**:
 
     -   **Runtime Version & Batch Type (`--version`)**: Always pass `--version`
-        explicitly (`--version=2.3`) when running `gcloud dataproc batches
-        submit` (Runtime `2.3` ships `fsspec=2025.3` and `gcsfs=2025.3`, which
-        is required by `gcp_utils` for `gs://` URI handling). Note that
-        `pyspark-notebook` batches are only supported on Dataproc Serverless
-        runtime `3.0+`; migrated `.py` scripts must be submitted as standard
-        `pyspark` batches (`gcloud dataproc batches submit pyspark ...
-        --version=2.3`).
+        explicitly (`--version=2.3`) when running
+        `gcloud dataproc batches submit` (Runtime `2.3` ships `fsspec=2025.3`
+        and `gcsfs=2025.3`, which is required by `gcp_spark_utils` for `gs://`
+        URI handling). Note that `pyspark-notebook` batches are only supported
+        on Dataproc Serverless runtime `3.0+`; migrated `.py` scripts must be
+        submitted as standard `pyspark` batches
+        (`gcloud dataproc batches submit pyspark ... --version=2.3`).
     -   **Staging & Dependencies Bucket Syntax**: When running `gcloud dataproc
         batches submit pyspark` with local files or scripts, you MUST specify
         both `--staging-bucket` and `--deps-bucket` flags (e.g.,

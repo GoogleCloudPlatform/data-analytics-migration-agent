@@ -87,8 +87,8 @@ Include the following sections in the unified plan file:
     confirming none were found).
 2.  **Implementation Details (`## Artifacts`)**: Specify which code files will
     be translated under `gcp/code/<workspace>/`, how they will be modified
-    (e.g., path translations, replacing `dbutils` with `gcp_utils`), which table
-    DDLs will be written under `gcp/ddl/<dataset>/<table>.sql`, and what
+    (e.g., path translations, replacing `dbutils` with `gcp_spark_utils`), which
+    table DDLs will be written under `gcp/ddl/<dataset>/<table>.sql`, and what
     features/operators will be generated in the Cloud Composer Airflow DAG at
     `gcp/composer/dags/<dag_id>.py`.
 3.  **Testing & Validation Strategy (`## Validation plan`)**: Define the test
@@ -297,8 +297,8 @@ path from Step A as `SKELETON_JSON_PATH` and the same
     (`DataprocCreateBatchOperator` for Spark, `BigQueryInsertJobOperator` for
     pure SQL, `PythonOperator` / `@task` for general tasks, or `@task.branch`
     for `condition_task`). Determine task state-passing strategy (Strategy A
-    native XCom for worker tasks vs. Strategy B `gcp_utils` emulation + sync
-    task for remote compute).
+    native XCom for worker tasks vs. Strategy B `gcp_spark_utils` emulation +
+    sync task for remote compute).
 3.  **Assemble DAG (`gcp/composer/dags/<dag_id>.py`)**: Instantiate the
     operators, define per-environment constants defaulting to the
     `development: true` environment (including `validationCatalogSuffix` catalog
@@ -568,8 +568,8 @@ detailing the migrated job.
             notebooks and populate the `Key Changes / Highlights` column for
             each file. You MUST focus strictly on **actual code changes**.
             Explicitly state what was translated (e.g., replacing `dbutils` with
-            `gcp_utils`, translating GCS/DBFS paths, SQL dialect changes, or
-            business logic alterations). Do NOT include trivial or obvious
+            `gcp_spark_utils`, translating GCS/DBFS paths, SQL dialect changes,
+            or business logic alterations). Do NOT include trivial or obvious
             information like "Preserved original `.py` source structure" or
             "Migrated file". Do NOT include file sizes.
         *   For **Migrated Tables** and **Other Files/Resources**, only list the

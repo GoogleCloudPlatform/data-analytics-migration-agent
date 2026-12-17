@@ -45,7 +45,8 @@ and allow parallelization.
 
 1.  **Pre-Action Check**: Invoke `gcp-am-action-ledger` with command
     `get_history` for `SOURCE_PATH` to recall previous transformations,
-    decisions, and context.
+    decisions, and context. Skip it when the ledger has no `.jsonl` file for
+    `SOURCE_PATH`, as `gcp-am-action-ledger` Step 3 describes.
 2.  **Parse Notebook**: Parse the `.ipynb` file at `SOURCE_PATH` as a JSON
     structure.
 3.  **Format Conversion Check (`CONVERT_TO_PY`)**:
@@ -71,10 +72,12 @@ and allow parallelization.
         *   Update the cell content with the translated code.
     *   For all other cell types (e.g., markdown) or languages: Leave them
         unchanged.
-    *   Don't add an initialization cell for `dbutils`. Only if the notebook
-        will run in a kernel that gets `gcp_utils` after it starts (for example
-        through `spark.submit.pyFiles`), insert one first code cell:
-        `from gcp_utils import dbutils`.
+    *   If any translated cell still references `dbutils`, insert one first code
+        cell, `from gcp_spark_utils import dbutils`, unless the user confirms
+        that the kernel starts with `GCP_SPARK_UTILS_AUTO_INIT=1` and
+        `gcp_spark_utils` already installed. Only the Dataproc batch templates
+        set that variable, not notebook kernels, and the import also works when
+        the startup hook ran.
 5.  **Save Notebook**: Write the modified JSON structure to `TARGET_PATH`.
 6.  **Post-Action Logging**: Invoke `gcp-am-action-ledger` with command
     `log_action` to record `--category="code"`, `--action="translated"`, the

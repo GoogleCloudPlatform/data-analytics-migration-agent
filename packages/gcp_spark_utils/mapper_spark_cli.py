@@ -47,8 +47,10 @@ _WORKSPACE = flags.DEFINE_string(
 )
 _ENABLE_FALLBACKS = flags.DEFINE_bool(
     'enable_fallbacks',
-    True,
-    'Whether to append generic catch-all ViewFS and RouterFS fallback rules.',
+    False,
+    'Whether to append catch-all ViewFS and RouterFS rules that send paths no'
+    ' mapping covers to the local filesystem (file:///). Off by default, so'
+    ' such paths fail instead of reading or writing local disk.',
 )
 _OUTPUT_FILE = flags.DEFINE_string(
     'output_file',

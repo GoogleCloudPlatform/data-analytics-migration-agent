@@ -1,35 +1,36 @@
 # How to Contribute
 
-We would love to accept your patches and contributions to this project.
+Thank you for your interest in Data Cloud Agentic Migrations.
 
-## Before you begin
+## Contribution policy
 
-### Sign our Contributor License Agreement
+This repository is a one-way mirror of Google's internal source of truth. We are
+not currently accepting external pull requests or code contributions. Pull
+requests from outside contributors can't be merged and will be closed.
 
-Contributions to this project must be accompanied by a
-[Contributor License Agreement](https://cla.developers.google.com/about) (CLA).
-You (or your employer) retain the copyright to your contribution; this simply
-gives us permission to use and redistribute your contributions as part of the
-project.
+## How you can help
 
-If you or your current employer have already signed the Google CLA (even if it
-was for a different project), you probably don't need to do it again.
+Your feedback helps us improve the skills and packages. Open a
+[GitHub issue](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/issues)
+to:
 
-Visit <https://cla.developers.google.com/> to see your current agreements or to
-sign a new one.
+-   Report a bug, such as an incorrect translation, a failing script, or a skill
+    instruction that doesn't work as described.
+-   Request a feature, such as support for another source platform or migration
+    scenario.
+-   Report a documentation problem, such as a typo, an unclear step, or a broken
+    link.
+-   Ask a question about using the skills and packages.
 
-### Review our Community Guidelines
+Share only sanitized, minimal reproduction steps in public issues. Never include
+private migration logs, source schemas, credentials, or proprietary code; see
+the [Support Policy](SUPPORT.md) for private support channels.
+
+Don't report security vulnerabilities in public issues. Follow the
+[Security Policy](SECURITY.md) instead.
+
+## Community guidelines
 
 This project follows
-[Google's Open Source Community Guidelines](https://opensource.google/conduct/).
-
-## Contribution process
-
-### Code Reviews
-
-All submissions, including submissions by project members, require review. We
-use [GitHub pull requests](https://docs.github.com/articles/about-pull-requests)
-for this purpose.
-
-Pull requests are reviewed on GitHub. Accepted changes are integrated through
-Google's internal source of truth and synchronized back to this repository.
+[Google's Open Source Community Guidelines](https://opensource.google/conduct/)
+and our [Code of Conduct](CODE_OF_CONDUCT.md).

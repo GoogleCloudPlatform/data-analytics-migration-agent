@@ -1,0 +1,1 @@
+import os; os.environ.get("GCP_SPARK_UTILS_AUTO_INIT", "").strip().lower() in ("1", "true", "yes", "on") and exec("try:\n import gcp_spark_utils.dbutils as _d; _d.install_builtins()\nexcept Exception:\n pass\n", {})

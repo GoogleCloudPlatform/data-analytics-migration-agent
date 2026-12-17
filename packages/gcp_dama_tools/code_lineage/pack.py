@@ -15,14 +15,17 @@
 """`lineage pack`: the handoff folder of a lineage store.
 
 `build_pack` attaches the store read-only to an in-memory DuckDB as `g`, so the
-store file never changes. It reads the planning reports of the stage of the
-latest stage run, which must have finished, since the `table_*` tables hold its
-projection. It writes the table-only export of `pack_tables`, optionally a
-copy of every store table (refusing a store with unexpected tables or JSON
-columns), the `explorer.html` page of `explorer`, the queries
-of `pack_queries` and a README to `<out>/<name>/`, and zips that folder to
-`<out>/<name>.zip`. Both are built in a staging folder under `<out>` and
-swapped in only when complete, so a failed run keeps the previous pack.
+store file never changes. The store is not trusted: every pack refuses a store
+with a DuckDB WAL file or that defines anything but its own base tables, and
+checks for views, macros and column expressions (which would run inside the
+pack queries) before any query reads `g`. It reads the planning
+reports of the stage of the latest stage run, which must have finished, since
+the `table_*` tables hold its projection. It writes the table-only export of
+`pack_tables`, optionally a copy of every store table (refusing JSON column
+names that are not plain identifiers), the `explorer.html` page of `explorer`,
+the queries of `pack_queries` and a README to `<out>/<name>/`, and zips that
+folder to `<out>/<name>.zip`. Both are built in a staging folder under `<out>`
+and swapped in only when complete, so a failed run keeps the previous pack.
 """
 
 import collections
@@ -65,12 +68,51 @@ _STORE_TABLES_SQL = """
     WHERE database_name = 'g'
     ORDER BY schema_name, table_name
 """
+# ATTACH replays `.wal` (and a `.wal.checkpoint` it marks), following symlinks,
+# before any check can run; a store that `lineage run` closed has none of these.
+_WAL_SUFFIXES = (".wal", ".wal.checkpoint", ".wal.recovery")
+# Views and macros of the attached store: the code that a query can run.
+# DuckDB's catalog functions list objects without running any of them, and the
+# `internal` flag is read from the untrusted file, so it is not used here.
+_STORE_CODE_SQL = """
+    SELECT 'view' AS kind, schema_name, view_name AS name FROM duckdb_views()
+    WHERE database_name = 'g'
+    UNION ALL SELECT function_type, schema_name, function_name
+    FROM duckdb_functions() WHERE database_name = 'g'
+    ORDER BY ALL
+"""
+# The other non-table objects a user can define. None runs while
+# `g.store_meta` is read: without a filter DuckDB binds no index. Types filter
+# on `internal` because DuckDB adds its built-in types to every schema.
+_STORE_INERT_OBJECTS_SQL = """
+    SELECT 'sequence' AS kind, schema_name, sequence_name AS name
+    FROM duckdb_sequences() WHERE database_name = 'g'
+    UNION ALL SELECT 'index', schema_name, index_name FROM duckdb_indexes()
+    WHERE database_name = 'g'
+    UNION ALL SELECT 'type', schema_name, type_name FROM duckdb_types()
+    WHERE database_name = 'g' AND NOT internal
+    ORDER BY ALL
+"""
 _JSON_COLUMNS_SQL = """
     SELECT schema_name, table_name, column_name FROM duckdb_columns()
     WHERE database_name = 'g' AND data_type = 'JSON'
     ORDER BY schema_name, table_name, column_index
 """
-# The only tables `--include-store` copies; a tampered store may hold others.
+# Both DEFAULT and generated column expressions; `duckdb_columns()` binds
+# views, so it runs only once the store is known to have none.
+_COLUMN_EXPRESSIONS_SQL = """
+    SELECT schema_name, table_name, column_name, column_default
+    FROM duckdb_columns()
+    WHERE database_name = 'g' AND column_default IS NOT NULL
+    ORDER BY schema_name, table_name, column_index
+"""
+# The only column expression a store may define (a generated column runs any
+# built-in function, such as `current_setting` or `sleep_ms`, on every read).
+_STORE_COLUMN_EXPRESSIONS = frozenset({
+    ("main", "evidence", "status", f"'{model.EvidenceStatus.ACTIVE.value}'"),
+})
+# The only objects a store may define, all base tables in schema `main`; a
+# tampered store may hold others.
 _STORE_TABLES = frozenset((*schema.TABLES, "store_meta"))
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -128,24 +170,119 @@ def _check_zip_target(zip_target: pathlib.Path, name: str) -> None:
     )
 
 
-def _check_schema_version(db_path: pathlib.Path, versions: list[int]) -> None:
+def _check_schema_version(
+    db_path: pathlib.Path, versions: Sequence[object]
+) -> None:
   """Raises `Error` if `versions` does not match `store.SCHEMA_VERSION`."""
-  if versions == [store.SCHEMA_VERSION]:
-    return
-  if len(versions) == 1 and versions[0] > store.SCHEMA_VERSION:
+  if (
+      len(versions) != 1
+      or not isinstance(versions[0], int)
+      or isinstance(versions[0], bool)
+  ):
+    raise Error(
+        f"{db_path} has schema version {versions}, not"
+        f" [{store.SCHEMA_VERSION}]; rebuild it with `lineage run`"
+    )
+  if versions[0] > store.SCHEMA_VERSION:
     raise Error(
         f"{db_path} has schema version {versions[0]}, newer than"
         f" {store.SCHEMA_VERSION} of this build; use a newer `lineage`"
     )
-  if len(versions) == 1 and versions[0] < store.SCHEMA_VERSION:
+  if versions[0] < store.SCHEMA_VERSION:
     raise Error(
         f"{db_path} has schema version {versions[0]}, older than"
         f" {store.SCHEMA_VERSION}; run `lineage run` to migrate it"
     )
-  raise Error(
-      f"{db_path} has schema version {versions}, not [{store.SCHEMA_VERSION}];"
-      " rebuild it with `lineage run`"
+
+
+def _check_no_wal(db_path: pathlib.Path) -> None:
+  """Raises `Error` if a WAL file sits next to the store or its resolved path."""
+  for store_path in (db_path, db_path.resolve()):
+    for suffix in _WAL_SUFFIXES:
+      wal = store_path.with_name(store_path.name + suffix)
+      if wal.is_symlink() or wal.exists():
+        raise Error(
+            f"{db_path}: found {wal}; the store was not closed cleanly, so"
+            " refusing to pack it (finish `lineage run` first)"
+        )
+
+
+def _check_objects(
+    conn: duckdb.DuckDBPyConnection, db_path: pathlib.Path, sql: str
+) -> None:
+  """Raises `Error` naming the first `(kind, schema, name)` row of `sql`."""
+  first = conn.execute(sql).fetchone()
+  if first is not None:
+    kind, schema_name, name = first
+    qualified = f"{schema_name}.{name}"
+    raise Error(
+        f"{db_path}: unexpected store {kind} {qualified!r}; refusing to pack it"
+    )
+
+
+def _check_column_expressions(
+    conn: duckdb.DuckDBPyConnection,
+    db_path: pathlib.Path,
+    table: str | None = None,
+) -> None:
+  """Raises `Error` on an unexpected column expression of `table` (None: any)."""
+  for row in conn.execute(_COLUMN_EXPRESSIONS_SQL).fetchall():
+    schema_name, row_table, column, _ = row
+    # DuckDB resolves table names case-insensitively.
+    if row in _STORE_COLUMN_EXPRESSIONS or (
+        table is not None and row_table.lower() != table.lower()
+    ):
+      continue
+    qualified = f"{schema_name}.{row_table}.{column}"
+    raise Error(
+        f"{db_path}: unexpected expression of store column {qualified!r};"
+        " refusing to pack it"
+    )
+
+
+def _check_store_code(
+    conn: duckdb.DuckDBPyConnection, db_path: pathlib.Path
+) -> None:
+  """Raises `Error` if `g` has code that reading `g.store_meta` could run."""
+  _check_objects(conn, db_path, _STORE_CODE_SQL)
+  _check_column_expressions(conn, db_path, "store_meta")
+
+
+def _check_store_catalog(
+    conn: duckdb.DuckDBPyConnection, db_path: pathlib.Path
+) -> None:
+  """Raises `Error` if `g` defines anything but the store's `main` tables."""
+  _check_objects(conn, db_path, _STORE_INERT_OBJECTS_SQL)
+  _check_column_expressions(conn, db_path)
+  for schema_name, table in conn.execute(_STORE_TABLES_SQL).fetchall():
+    if schema_name != "main" or table not in _STORE_TABLES:
+      qualified = f"{schema_name}.{table}"
+      raise Error(
+          f"{db_path}: unexpected store table {qualified!r}; refusing to"
+          " pack it"
+      )
+
+
+def _attach_store(
+    conn: duckdb.DuckDBPyConnection, db_path: pathlib.Path
+) -> None:
+  """Attaches the store as `g`, refusing it before any of its code can run."""
+  _check_no_wal(db_path)
+  conn.execute(
+      f"ATTACH {pack_tables.sql_literal(str(db_path))} AS g"
+      " (TYPE DUCKDB, READ_ONLY)"
   )
+  _check_store_code(conn, db_path)
+  versions = [
+      version
+      for (version,) in conn.execute(
+          "SELECT schema_version FROM g.store_meta LIMIT 2"
+      ).fetchall()
+  ]
+  _check_schema_version(db_path, versions)
+  # After the version, so a newer store's new table, index or column default
+  # gets the version message.
+  _check_store_catalog(conn, db_path)
 
 
 def build_pack(
@@ -175,10 +312,13 @@ def build_pack(
   Raises:
     Error: If `name` is not a plain folder name, `<out>/<name>` exists and is
       not a pack or contains the store/output directory, the store is missing,
-      has another schema version, or its latest stage run is missing,
-      unfinished, or out of sync with the table graph, or that stage's reports
-      are missing, unreadable or inconsistent, or `include_store` is set and
-      the store has an unexpected table or JSON column.
+      has a DuckDB WAL file (`<store>.wal*`, also next to its resolved path),
+      defines anything but its own base tables (a view, macro, table macro,
+      sequence, index, type, column expression or other table), has another
+      schema version, or its latest stage run is missing, unfinished, or out
+      of sync with the table graph, or that stage's reports are missing,
+      unreadable or inconsistent, or `include_store` is set and the store has
+      a JSON column whose name is not a plain identifier.
     OSError: If the pack cannot be written.
     duckdb.Error: If a store table cannot be read.
   """
@@ -196,13 +336,7 @@ def build_pack(
   with duckdb.connect() as conn:
     # The store's schema version and latest stage run.
     try:
-      conn.execute(
-          f"ATTACH {pack_tables.sql_literal(str(db_path))} AS g (READ_ONLY)"
-      )
-      ((versions,),) = conn.execute(
-          "SELECT list(schema_version) FROM g.store_meta"
-      ).fetchall()
-      _check_schema_version(db_path, versions)
+      _attach_store(conn, db_path)
       latest_run = conn.execute(_LATEST_RUNS_SQL).fetchone()
     except duckdb.Error as e:
       raise Error(f"Cannot read the store {db_path}: {e}") from e
@@ -329,17 +463,9 @@ def _write_store(
     db_path: pathlib.Path,
 ) -> list[tuple[str, int]]:
   """Copies the store tables to `raw/store/` with views; returns row counts."""
-  # Refuse an unknown table or JSON column name of the store before building
-  # any COPY or view SQL from it.
-  tables: list[str] = []
-  for schema_name, table in conn.execute(_STORE_TABLES_SQL).fetchall():
-    if schema_name != "main" or table not in _STORE_TABLES:
-      qualified = f"{schema_name}.{table}"
-      raise Error(
-          f"{db_path}: unexpected store table {qualified!r}; refusing to"
-          " pack it"
-      )
-    tables.append(table)
+  # `_attach_store` allowed only the store's own tables; refuse a JSON column
+  # name that is not a plain identifier before building any view SQL from it.
+  tables = [table for _, table in conn.execute(_STORE_TABLES_SQL).fetchall()]
   json_columns: collections.defaultdict[str, list[str]] = (
       collections.defaultdict(list)
   )

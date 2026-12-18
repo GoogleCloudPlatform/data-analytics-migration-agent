@@ -60,13 +60,30 @@ from . import layout as layout_lib
 from . import settings as settings_lib
 from . import term
 
-# Databricks PATs start `dapi` and OAuth secrets `dose`; Azure AD and OAuth
-# tokens are long opaque strings. The `key = value` pattern covers config files
-# and the `'key': 'value'` form of a dict or JSON payload in an exception, for
-# any key ending in one of the words: `azure_client_secret`, `access_token`...
-_REDACTIONS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"dapi[0-9a-f]{16,}", re.IGNORECASE), "dapi<redacted>"),
-    (re.compile(r"dose[0-9a-f]{16,}", re.IGNORECASE), "dose<redacted>"),
+# Databricks PATs start `dapi` and OAuth secrets `dose`. The lookbehind blocks
+# words like `cloudapi...` while still matching after `_` (`my_dapi...`), URL
+# percent escapes (`%3D`, `%22`), and repr-escaped `\n`/`\r`/`\t`. Each branch
+# is fixed-width so Python 3.10 accepts it. The jobs stage scrubs the same
+# tokens from the job definitions it writes.
+DATABRICKS_TOKEN_PATTERN = re.compile(
+    r"""
+    (?:
+      (?<![A-Za-z0-9])       # start or non-alphanumeric (allows `_`)
+      | (?<=%[0-9A-Fa-f]{2}) # right after a URL percent escape
+      | (?<=\\[nrt])         # right after a repr-escaped newline or tab
+    )
+    (dapi|dose)[0-9a-f]{16,}
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+# Azure AD and OAuth tokens are long opaque strings. The `key = value` pattern
+# covers config files and the `'key': 'value'` form of a dict or JSON payload in
+# an exception, for any key ending in one of the words: `azure_client_secret`,
+# `access_token`...
+_REDACTIONS: tuple[
+    tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...
+] = (
+    (DATABRICKS_TOKEN_PATTERN, lambda m: f"{m.group(1).lower()}<redacted>"),
     (re.compile(r"(?i)\bbearer\s+[\w\-.=+/]{12,}"), "Bearer <redacted>"),
     (
         re.compile(
@@ -76,7 +93,7 @@ _REDACTIONS: list[tuple[re.Pattern[str], str]] = [
         r"\1\2\3<redacted>",
     ),
     (re.compile(r"eyJ[\w\-]{10,}\.[\w\-]{10,}\.[\w\-]{10,}"), "<redacted-jwt>"),
-]
+)
 # C0 and C1 control characters, except tab and newline. Names read from a
 # workspace -- notebooks, tables, warehouses -- are not ours, and one holding
 # an escape sequence must not be able to drive the terminal.

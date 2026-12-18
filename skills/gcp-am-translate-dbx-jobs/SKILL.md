@@ -440,7 +440,12 @@ All relative paths below are relative to the migration project root directory
 
         *   `"spark.jars.packages": "io.delta:delta-spark_2.13:3.2.1"` (or
             `io.delta:delta-spark_2.13:3.2.0` for Dataproc Serverless 2.2,
-            `io.delta:delta-spark_2.12:2.4.0` for Dataproc Serverless 2.1)
+            `io.delta:delta-spark_2.12:2.4.0` for Dataproc Serverless 2.1),
+            unless the user, `gcp/<env>/instructions.md`, or
+            `gcp/infrastructure/` provides pre-staged Delta Lake JAR URIs, a
+            custom container image, or a custom `spark.jars.ivySettings` file;
+            in that case, use that source instead as described in
+            `gcp-da-hosted-spark`.
         *   `"spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension"`
         *   `"spark.sql.catalog.spark_catalog":
             "org.apache.spark.sql.delta.catalog.DeltaCatalog"`

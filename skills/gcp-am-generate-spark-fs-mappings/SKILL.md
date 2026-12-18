@@ -88,6 +88,17 @@ This skill should be executed by the calling agent or a specialized subagent.
         and tell the user which paths Spark will not route.
     *   Write the resulting `spark-fs-mappings.json` or `spark-fs-mappings.conf`
         to the project root directory.
+    *   **RouterFileSystem JAR**: The CLI routes `source_mount` mappings through
+        Hadoop's built-in `ViewFileSystem` and scheme-qualified `source_uri`
+        mappings through `io.lakefs.routerfs.RouterFileSystem`, which needs a
+        third-party JAR on the Spark classpath. If the generated configuration
+        sets `io.lakefs.routerfs.RouterFileSystem` (in any
+        `spark.hadoop.fs.<scheme>.impl` key), ask the user for the Cloud Storage
+        URI of a vetted `hadoop-router-fs` assembly JAR (built from a pinned
+        commit SHA and checked against its SHA-256 digest), and report it with
+        the output so the Spark job loads it via Dataproc `--jars` /
+        `pyspark_batch.jar_file_uris`. Never search for, download, or build the
+        JAR yourself.
 
 3.  **Post-Action Logging**:
 

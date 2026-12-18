@@ -16,9 +16,8 @@ Always process and validate specific **partitions** (typically a single day or
 hour) rather than full tables to avoid unnecessary compute cost and runtime. If
 the migrated pipeline's recalculation logic does not overwrite target partitions
 idempotently, clear the target partition in the destination table before running
-the test. Run this only in the development environment (`development: true` and
-not `reference: true`); every other environment is read-only for the agent and
-changes only through the customer's CI/CD (`environments.md` §2).
+the test. Run this only in the development environment (`environments.md` §2);
+the agent never clears partitions or runs tests in any other environment.
 
 ## 2. Validation Config Preflight Rules (`validation-config.yaml`)
 
@@ -127,8 +126,9 @@ progressing from fast smoke tests to full cross-environment comparisons:
 -   **How to apply**: Generate the QA validation configuration files so CI/CD or
     human operators can run the migrated pipeline in the GCP QA environment and
     compare target partitions against the source QA/staging oracle via
-    `gcp-bqms-validation`. The agent does not run the pipeline in QA itself,
-    because QA is read-only for the agent (`environments.md` §2). The generated
+    `gcp-bqms-validation`. The agent only generates these configs and never runs
+    the pipeline or Level 4 validation from the agent workstation, because QA
+    and staging get no live agent access (`environments.md` §2). The generated
     configs reference the Databricks token with `passwordSecret:` (Secret
     Manager), never a literal value. Ask the user for the secret resource path
     (and `secretProjectId` if the secret is in another project) instead of
@@ -142,9 +142,10 @@ progressing from fast smoke tests to full cross-environment comparisons:
     production).
 -   **How to apply**: Generate production validation configuration files so
     CI/CD or human operators can compare production output partitions via
-    `gcp-bqms-validation`. The generated configs reference the Databricks token
-    with `passwordSecret:` (Secret Manager), never a literal value; ask the user
-    for the secret path, as in Level 4.
+    `gcp-bqms-validation`; never run Level 5 validation from the agent
+    workstation. The generated configs reference the Databricks token with
+    `passwordSecret:` (Secret Manager), never a literal value; ask the user for
+    the secret path, as in Level 4.
 
 ## 4. End-to-End Validation Loop
 

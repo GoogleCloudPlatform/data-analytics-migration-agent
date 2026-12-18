@@ -291,17 +291,37 @@ def load_profiles(path: str | None = None) -> list[Profile]:
   # The Databricks CLI writes `[DEFAULT]` as an ordinary profile, so leaving the
   # default behaviour in place both hides that profile and silently grafts its
   # host and credentials onto every sibling. Naming the default section
-  # something unwritable disables the mechanism entirely.
-  parser = configparser.ConfigParser(default_section=_NO_DEFAULT_SECTION)
+  # something unwritable disables the mechanism entirely. Values are literal,
+  # as the Databricks CLI writes them: with `%` interpolation, a secret holding
+  # `%` fails to load with an error that quotes the rest of the secret.
+  parser = configparser.ConfigParser(
+      default_section=_NO_DEFAULT_SECTION, interpolation=None
+  )
   try:
     parser.read(resolved, encoding="utf-8-sig")
-  except configparser.Error as e:
-    raise errors.ConfigError(f"Failed to parse {resolved}: {e!r}") from e
-  except UnicodeDecodeError as e:
+  except configparser.MissingSectionHeaderError as e:
+    # This error and `ParsingError` quote the offending lines, which can hold a
+    # token, so only line numbers are reported and the error is not chained.
     raise errors.ConfigError(
-        f"{resolved} is not valid UTF-8: {e!r}. Re-save the file as UTF-8, or"
+        f"Failed to parse {resolved}: line {e.lineno} comes before the first"
+        " [profile] header."
+    ) from None
+  except configparser.ParsingError as e:
+    line_numbers = ", ".join(str(lineno) for lineno, _ in e.errors)
+    noun = "line" if len(e.errors) == 1 else "lines"
+    raise errors.ConfigError(
+        f"Failed to parse {resolved}: invalid syntax on {noun} {line_numbers}"
+        " (expected a [profile] header or a `key = value` setting)."
+    ) from None
+  except configparser.Error as e:
+    raise errors.ConfigError(f"Failed to parse {resolved}: {e}") from e
+  except UnicodeDecodeError as e:
+    # `str(e)` and `from None`: `repr(e)` and `e.object` carry the raw bytes of
+    # the 8 KiB chunk being decoded (the whole file for typical configs).
+    raise errors.ConfigError(
+        f"{resolved} is not valid UTF-8: {e}. Re-save the file as UTF-8, or"
         " recreate it with `databricks configure`."
-    ) from e
+    ) from None
 
   profiles = []
   for section in parser.sections():

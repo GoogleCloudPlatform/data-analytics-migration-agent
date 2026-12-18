@@ -24,7 +24,7 @@ the store.
 """
 
 import collections
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import contextlib
 import dataclasses
 import datetime
@@ -45,23 +45,88 @@ import zlib
 
 from . import json_values  # Relative imports for standalone package execution.
 
-READER_VERSION = "3"
+READER_VERSION = "4"
 MAX_WARNINGS = 100
 SECRET_MARKER = "[REDACTED_SECRET]"
 _MAX_JSON_TEXT_DEPTH = 3  # Nesting levels of JSON text scrubbed decoded.
 _ADF_PREFIX = "adf_"
 _FACTORY_FIELDS = ("SubscriptionId", "ResourceGroup", "DataFactoryName")
+# A key's separator: plain, URL-encoded once or twice, an HTML entity or a JSON
+# escape.
+_SEPARATORS = ("=", "%3d", "%253d", "&#61;", "\\u003d")
+_SEP = f"(?:{'|'.join(map(re.escape, _SEPARATORS))})"
+# Lower-cased JSON key endings that name a secret, compared with `-`, `_` and
+# `.` dropped (`sqlPassword`, `x-functions-key`, `API_KEY`,
+# `fs.s3a.secret.key`); also line needles.
+_SECRET_KEY_NAMES = tuple("""
+    password passwd pwd passphrase credential credentials secret token apikey
+    accesskey secretkey accountkey privatekey authkey encryptionkey signingkey
+    functionskey functionkey subscriptionkey serviceprincipalkey authorization
+    """.split())
+_DROP_KEY_SEPARATORS = str.maketrans("", "", "-_.")
+# Lower-cased ABFS Spark conf keys (also after `spark.hadoop.`) whose value is a
+# storage key, client secret or SAS token; the account comes after the prefix.
+_SECRET_CONF_PREFIXES = (
+    "fs.azure.account.key.",
+    "fs.azure.account.oauth2.client.secret.",
+    "fs.azure.account.oauth2.refresh.token.",
+    "fs.azure.account.oauth2.user.password.",
+    "fs.azure.sas.",
+)
+# The `fs.azure.sas.` key (also per account) whose value is a class name.
+_SAS_PROVIDER_KEY = "fs.azure.sas.token.provider.type"
+# The lower-cased keys through which a secret's value is looked up.
+_VALUE_KEYS = ("defaultvalue", "value")
+# An ADF expression: one `@{...}` (quote-aware, so `}` in a string literal is
+# fine), or a call `@name(...)` followed only by `.name`, `?.name` or `[...]`.
+# Anything else after them, or an unclosed `@{`/`@name(`, makes it a literal.
+_ADF_EXPRESSION = re.compile(
+    r"@(?:\{(?:[^}']++|'[^']*+')*+\}"
+    r"|[A-Za-z_]\w*\(.*\)(?:\??\.[A-Za-z_]\w*|\[[^\[\])]*\])*+)\Z",
+    re.DOTALL,
+)
+# A whole Databricks secret reference, as `metastore_key` reads it.
+_SECRET_REF = re.compile(r"\{\{\s*secrets/[^/{}\s]+/[^/{}\s]+\s*\}\}")
+# A URL query or form parameter: its prefix (`?`, `&`, `;`, encoded once or
+# twice or as `\u0026`, or the start of a string, a blank or a quote), then,
+# after the name and separator, its value up to `&` (also encoded).
+_ENCODED_QUERY_PREFIXES = ("%26", "%3f", "%2526", "%253f", "\\u0026")
+_QUERY_PREFIX = (
+    r"(?:[?&;]|"
+    + "|".join(map(re.escape, _ENCODED_QUERY_PREFIXES))
+    + r"""|(?<![^\s"']))"""
+)
+# Its complement: any other character before a key.
+_NOT_QUERY_PREFIX = r"""(?<=.)(?<![?&;\s"'])""" + "".join(
+    f"(?<!{re.escape(prefix)})" for prefix in _ENCODED_QUERY_PREFIXES
+)
+_QUERY_VALUE = r"""(?:\\u002b|(?!%26|%2526)[^&;\s"'\\])+"""
+_QUERY_NAMES = ("client_secret", "code", "access_token", "api_key")
 # A connection-string secret key and its separator. `Password` also ends
 # `ConnectionPassword` and dotted config keys (`spark.jdbc.password=`); a SQL
 # column (`ON f.AccountKey = a.AccountKey`) over-redacts, never leaks.
+# A bare `client_secret=` after a query prefix is left to the URL/form pattern,
+# which stops at `&`; after any other character (`oauth_`, `,`), or spaced or
+# quoted (also JSON-escaped), it is matched here.
 _CONN_KEY = (
-    r"(?:AccountKey|SharedAccessKey|SharedAccessSignature|Password|Pwd)"
-    r"[^\S\r\n]*(?:=|%3d|\\u003d)"
+    r"(?:(?:AccountKey|SharedAccessKey|SharedAccessSignature|Password|Passwd"
+    rf"|Pwd|AccessKey|{_NOT_QUERY_PREFIX}client_Secret|(?<!client_)Secret)"
+    r"[^\S\r\n]*"
+    + _SEP
+    + r"|client_secret(?:[^\S\r\n]+"
+    + _SEP
+    + r"|"
+    + _SEP
+    + r"""(?=[^\S\r\n]|["'{]|\\["']|\\u00(?:22|27)|%(?:2[27]|7b))))"""
+)
+_CONN_NEEDLES = tuple(
+    "accountkey sharedaccess password passwd pwd accesskey secret".split()
 )
 # After a quote: optionally `;`, then the next key. A backslash before such a
 # quote is no escape but ends its value (`Password="a\";AccountKey=...`), so a
-# misread escape cannot swallow the next secret.
-_THEN_KEY = r"[^\S\r\n]*;?[^\S\r\n]*" + _CONN_KEY
+# misread escape cannot swallow the next secret. Possessive blanks keep a run of
+# blanks after an escaped quote linear.
+_THEN_KEY = r"[^\S\r\n]*+(?:;[^\S\r\n]*+)?" + _CONN_KEY
 # A quoted value, inner quotes doubled or backslash-escaped: plain (`"`, `'`)
 # or in JSON text (`\"`, `\u0022`, `\u0027`; an escaped backslash before
 # another or before the quote is one pair). The closing quote is neither half
@@ -98,27 +163,33 @@ _BRACED = (
 # A URL-encoded quoted or braced value (`%22`, `%27`, `%7B`) runs to the next
 # `&`, space or quote: it over-redacts the rest of the encoded string.
 _PCT_QUOTED = r"%(?:2[27]|7b)[^&\s\"']+"
-# Else a bare value (also after an unclosed quote) up to `;`, `%3B`, a quote or
-# an escaped quote. A quote followed by `, name(` ends an ADF string literal
-# before a function-call argument (`@concat('Pwd=', activity('A'))`), so it is
-# no opener; only an unclosed value starting with `, name(` is exempt, and any
+# Else a bare value (also after an unclosed quote) up to `;`, `%3B` or an
+# escaped quote. A raw quote inside it is kept in the value unless a JSON string
+# closer (`,` `:` `}` `]`) or the end follows, so JSON text with a duplicate key
+# stays valid. A quote followed by `, name(` ends an ADF string literal before a
+# function-call argument (`@concat('Pwd=', activity('A'))`), so it is no
+# opener; only an unclosed value starting with `, name(` is exempt, and any
 # other quote the patterns misread over-redacts, never leaks.
+_BARE_CHAR = r"""(?:\\\\|\\(?!\\|["']|u00(?:22|27|3b))|(?!%3b)[^;"'\\\r\n])"""
 _BARE = (
     r"""(?:\\["']|["'](?![^\S\r\n]*,[^\S\r\n]*[A-Za-z_]\w*\()"""
     r"|\\u00(?:22|27)|\{)?(?!\s)"
-    r"""(?:\\\\|\\(?!\\|["']|u00(?:22|27|3b))|(?!%3b)[^;"'\\\r\n])+"""
+    + _BARE_CHAR
+    + r"(?:"
+    + _BARE_CHAR
+    + r"""|["'](?!\s*(?:[,:}\]]|$)))*"""
 )
-# Secret kind: (lowercase substring prechecks, pattern, replacement), applied in
-# this order, so a whole `SharedAccessSignature=` value is replaced only once.
+# Secret kind: (lowercase substring prechecks, pattern), applied in this order,
+# so a whole `SharedAccessSignature=` value is replaced only once. A pattern's
+# groups are the key part it keeps; the rest of the match is the value.
 _SECRETS = types.MappingProxyType({
     "connection_string": (
-        ("accountkey", "sharedaccess", "password", "pwd"),
+        _CONN_NEEDLES,
         re.compile(
             rf"({_CONN_KEY}[^\S\r\n]*)"
             rf"(?:{_QUOTED}|{_BRACED}|{_PCT_QUOTED}|{_BARE})",
             re.IGNORECASE,
         ),
-        rf"\g<1>{SECRET_MARKER}",
     ),
     "databricks_token": (
         ("dapi", "dose"),
@@ -129,18 +200,10 @@ _SECRETS = types.MappingProxyType({
             r"(?:dapi|dose)[0-9a-f]{32,}(?:-\d+)?(?![A-Za-z0-9])",
             re.IGNORECASE,
         ),
-        SECRET_MARKER,
     ),
     "url_signature": (
-        ("sig=", "sig%3d"),
-        re.compile(
-            r"""
-            ((?:[?&;]|%26|%3f|\\u0026)sig(?:=|%3d))  # Prefix + separator,
-            (?:\\u002b|(?!%26)[^&;\s"'\\])+  # then secret (`+` as `\u002b`).
-            """,
-            re.IGNORECASE | re.VERBOSE,
-        ),
-        rf"\g<1>{SECRET_MARKER}",
+        tuple(f"sig{sep}" for sep in _SEPARATORS),
+        re.compile(rf"({_QUERY_PREFIX}sig{_SEP}){_QUERY_VALUE}", re.IGNORECASE),
     ),
     "client_secret": (
         # Entra client secrets: 3 characters, a digit, then `Q~` (or `Q%7E`).
@@ -149,13 +212,54 @@ _SECRETS = types.MappingProxyType({
             r"(?:[A-Za-z0-9_\-.~]|%7[eE]){3}\dQ(?:~|%7[eE])"
             r"(?:[A-Za-z0-9_\-.~]|%7[eE]){31,34}"
         ),
-        SECRET_MARKER,
+    ),
+    "query_secret": (
+        tuple(
+            name + sep
+            for name, sep in itertools.product(_QUERY_NAMES, _SEPARATORS)
+        ),
+        re.compile(
+            rf"({_QUERY_PREFIX}(?:{'|'.join(_QUERY_NAMES)}){_SEP})"
+            + _QUERY_VALUE,
+            re.IGNORECASE,
+        ),
+    ),
+    # The password of URL userinfo, up to the authority's last `@` (the user may
+    # hold `@`, as in `user@server`). Neither part holds `;`, so a JDBC
+    # `host:port;user=name@server` is no userinfo.
+    "url_userinfo": (
+        ("://",),
+        re.compile(r"""(://[^\s/?#:;"'\\]*:)[^\s/?#;"'\\]+(?=@)"""),
+    ),
+    # A whole `Bearer` token or `Basic` base64 credential with a digit (or `+`,
+    # `=` in base64), so names and paths such as `Basic Copy_Orders`,
+    # `Bearer Token_Refresh` or `Basic Validation/01_ingest` keep their text. A
+    # `Bearer` token whose start an earlier pattern replaced loses its tail.
+    "authorization": (
+        ("bearer", "basic"),
+        re.compile(
+            r"(\b(?i:bearer)[^\S\r\n]+)"
+            rf"(?:{re.escape(SECRET_MARKER)}[A-Za-z0-9\-._~+]+=*"
+            r"|(?=[A-Za-z0-9\-._~+]*\d)[A-Za-z0-9\-._~+]{8,}=*)"
+            r"(?![A-Za-z0-9\-._~+/=])"
+            r"|(\b(?i:basic)[^\S\r\n]+)"
+            r"(?=[A-Za-z0-9+/]*[0-9+=])[A-Za-z0-9+/]{8,}={0,2}"
+            r"(?![A-Za-z0-9\-._~+/=])"
+        ),
     ),
 })
 _SECRET_NEEDLES = tuple(
-    itertools.chain.from_iterable(
-        needles for needles, _, _ in _SECRETS.values()
-    )
+    itertools.chain.from_iterable(needles for needles, _ in _SECRETS.values())
+)
+# Lower-cased text that makes a line worth scrubbing: a pattern's needle, a JSON
+# escape (`\u`, or `\/` hiding `://` at any escaping depth), a `SecureString` or
+# an ABFS conf key.
+_PRECHECK_NEEDLES = (
+    "\\u",
+    "\\/",
+    "securestring",
+    *_SECRET_CONF_PREFIXES,
+    *_SECRET_NEEDLES,
 )
 # Variable parts of a parameter value, masked when parameter sets are compared.
 _MASKS = (
@@ -507,13 +611,21 @@ def scrub_secrets(value: object) -> tuple[object, collections.Counter[str]]:
   """Replaces the secret part of every string in `value` with `SECRET_MARKER`.
 
   Replaced are the values of connection-string secrets (`AccountKey=`,
-  `SharedAccessKey=`, `SharedAccessSignature=`, `Password=`, `Pwd=`), Databricks
-  `dapi`/`dose` tokens, the `sig=` value of a URL and Entra client secrets; the
-  rest of each string is kept. A string that is itself JSON text (an object or
-  array, such as an Object run parameter) is scrubbed as its decoded value and,
-  only if that replaced a secret, re-encoded, so redaction cannot break its
-  syntax; other strings, and JSON text with a duplicate key (which decoding
-  would drop), go through the patterns.
+  `AccessKey=`, `SharedAccessKey=`, `SharedAccessSignature=`, `Password=`,
+  `Passwd=`, `Pwd=`, `ClientSecret=` and other `Secret=`), Databricks
+  `dapi`/`dose` tokens, the `sig=`, `client_secret=`, `code=`, `access_token=`
+  and `api_key=` values of a URL or form, Entra client secrets, the password of
+  URL userinfo and `Bearer`/`Basic` credentials; the rest of each string is
+  kept. Then a literal string is replaced whole when it is secret by its key: a
+  secret-named key (`sqlPassword`, `x-functions-key`, an ABFS
+  `fs.azure.account.key.<account>` conf key), the `value` or `defaultValue` of
+  one or of a `SecureString` object, or an item of a list under one. Kept are
+  empty strings, the marker, ADF expressions (not as an opaque `SecureString`
+  value) and whole `{{secrets/...}}` refs. A string that is itself JSON text (an
+  object or array, such as an Object run parameter) is scrubbed as its decoded
+  value and, only if that replaced a secret, re-encoded, so redaction cannot
+  break its syntax; other strings, and JSON text with a duplicate key (which
+  decoding would drop), go through the patterns.
 
   Args:
     value: A JSON value: a string, or a mapping or list that may hold strings.
@@ -526,33 +638,102 @@ def scrub_secrets(value: object) -> tuple[object, collections.Counter[str]]:
 
 
 def _scrub(
-    item: object, depth: int, counts: collections.Counter[str]
+    item: object,
+    depth: int,
+    counts: collections.Counter[str],
+    under_secret_key: bool = False,
+    opaque: bool = False,
 ) -> object:
   """Scrubs every string of a JSON value, adding the replacements to `counts`."""
   if isinstance(item, str):
-    return _scrub_text(item, depth, counts)
+    return _scrub_text(item, depth, counts, under_secret_key, opaque)
   if isinstance(item, Mapping):
+    # A `SecureString` object holds an opaque secret value under any key name:
+    # never JSON text or an expression, unlike a `dbCredentials` object.
+    secure = _is_secure_string(item)
     return {
-        _scrub(key, depth, counts): _scrub(child, depth, counts)
+        _scrub(key, depth, counts): _scrub(
+            child,
+            depth,
+            counts,
+            _is_secret_key(key, under_secret_key or secure),
+            secure and _is_value_key(key),
+        )
         for key, child in item.items()
     }
   if isinstance(item, list):
-    return [_scrub(child, depth, counts) for child in item]
+    return [
+        _scrub(child, depth, counts, under_secret_key, opaque) for child in item
+    ]
   return item
 
 
-def _scrub_text(text: str, depth: int, counts: collections.Counter[str]) -> str:
+def _is_secure_string(item: Mapping[object, object]) -> bool:
+  """Whether a JSON object is typed `SecureString` (in any case)."""
+  kind = item.get("type") or item.get("Type")
+  return isinstance(kind, str) and kind.lower() == "securestring"
+
+
+def _is_value_key(key: object) -> bool:
+  """Whether `key` is `value` or `defaultValue`, in any case."""
+  return isinstance(key, str) and key.lower() in _VALUE_KEYS
+
+
+def _is_secret_key(key: object, holds_secret: bool) -> bool:
+  """Whether `key` names a secret or, in a secret's object, holds its value."""
+  if not isinstance(key, str):
+    return False
+  if holds_secret and _is_value_key(key):
+    return True
+  lowered = key.lower()
+  conf = lowered.removeprefix("spark.hadoop.")
+  if conf.startswith(_SECRET_CONF_PREFIXES) and not conf.startswith(
+      _SAS_PROVIDER_KEY
+  ):
+    return True
+  return lowered.translate(_DROP_KEY_SEPARATORS).endswith(_SECRET_KEY_NAMES)
+
+
+def _should_replace_whole(text: str, opaque: bool) -> bool:
+  """False for empty text, the marker, refs and (unless opaque) expressions."""
+  return (
+      bool(text)
+      and text != SECRET_MARKER
+      and not _SECRET_REF.fullmatch(text)
+      and (opaque or not _ADF_EXPRESSION.match(text))
+  )
+
+
+def _may_hold_secret(lowered: str) -> bool:
+  """Whether lower-cased text has a needle or a secret key name."""
+  if any(needle in lowered for needle in _PRECHECK_NEEDLES):
+    return True
+  squashed = lowered.translate(_DROP_KEY_SEPARATORS)
+  return any(name in squashed for name in _SECRET_KEY_NAMES)
+
+
+def _scrub_text(
+    text: str,
+    depth: int,
+    counts: collections.Counter[str],
+    under_secret_key: bool = False,
+    opaque: bool = False,
+) -> str:
   """Scrubs lossless JSON text as its decoded value, other text by pattern."""
   lowered = text.lower()
   if (
       depth < _MAX_JSON_TEXT_DEPTH
+      and not opaque
       and text.lstrip().startswith(("{", "["))
-      and ("\\u" in lowered or any(n in lowered for n in _SECRET_NEEDLES))
+      and (under_secret_key or _may_hold_secret(lowered))
   ):
     found: collections.Counter[str] = collections.Counter()
     try:
       decoded = _scrub(
-          json.loads(text, object_pairs_hook=_unique_keys), depth + 1, found
+          json.loads(text, object_pairs_hook=_unique_keys),
+          depth + 1,
+          found,
+          under_secret_key,
       )
     except (ValueError, RecursionError):  # Not lossless JSON text, too deep.
       pass
@@ -560,13 +741,33 @@ def _scrub_text(text: str, depth: int, counts: collections.Counter[str]) -> str:
       counts.update(found)
       # Re-encoded only when a secret was replaced, else kept exactly.
       return json.dumps(decoded, ensure_ascii=False) if found else text
-  for secret_kind, (needles, pattern, replacement) in _SECRETS.items():
+  for secret_kind, (needles, pattern) in _SECRETS.items():
     if not any(needle in lowered for needle in needles):
       continue
-    text, replaced = pattern.subn(replacement, text)
-    if replaced:
-      counts[secret_kind] += replaced
+    redaction = _Redaction()
+    text = pattern.sub(redaction, text)
+    if redaction.count:
+      counts[secret_kind] += redaction.count
+  # Under a secret's key, a literal the patterns left is replaced whole.
+  if under_secret_key and _should_replace_whole(text, opaque):
+    counts["secret_key"] += 1
+    return SECRET_MARKER
   return text
+
+
+@dataclasses.dataclass
+class _Redaction:
+  """A `re.sub` callback that replaces and counts values not yet the marker."""
+
+  count: int = 0
+
+  def __call__(self, match: re.Match[str]) -> str:
+    """Keeps the match's key part (its groups) and replaces its value."""
+    key = "".join(group for group in match.groups() if group)
+    if match[0][len(key) :] == SECRET_MARKER:  # Replaced by an earlier pattern.
+      return match[0]
+    self.count += 1
+    return key + SECRET_MARKER
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -705,26 +906,7 @@ def _jsonl_records(
   """Yields `(name, line number, scrubbed record)` per JSON line of `kind`."""
   try:
     with io.TextIOWrapper(open_file(), encoding="utf-8") as lines:
-      for line_no, line in enumerate(lines, start=1):
-        if not line.strip():
-          continue
-        try:
-          value = json.loads(line)
-        except json.JSONDecodeError:
-          report.bad_lines[name] += 1
-          report.warn(f"{name}:{line_no}: not JSON")
-          continue
-        # A secret needs a needle in the line or a `\u` escape that hides one.
-        lowered = line.lower()
-        if "\\u" in lowered or any(
-            needle in lowered for needle in _SECRET_NEEDLES
-        ):
-          value, counts = scrub_secrets(value)
-          if counts:
-            report.secrets_by_record_kind.setdefault(
-                kind, collections.Counter()
-            ).update(counts)
-        yield name, line_no, json_values.as_mapping(value)
+      yield from _scrubbed_lines(lines, name, kind, report)
   except (
       OSError,
       EOFError,
@@ -735,6 +917,30 @@ def _jsonl_records(
       zlib.error,
   ) as e:  # Corrupt, encrypted or unsupported zip members raise these.
     raise Error(f"Cannot read {name} of ADF dump {root}: {e}") from e
+
+
+def _scrubbed_lines(
+    lines: Iterable[str], name: str, kind: Kind, report: AdfDumpReport
+) -> Iterator[tuple[str, int, Mapping[str, object]]]:
+  """Yields the scrubbed JSON lines of file `name`; counts the other lines."""
+  for line_no, line in enumerate(lines, start=1):
+    if not line.strip():
+      continue
+    try:
+      value = json.loads(line)
+    except json.JSONDecodeError:
+      report.bad_lines[name] += 1
+      report.warn(f"{name}:{line_no}: not JSON")
+      continue
+    # A secret needs a needle or a secret key name in the line, or a JSON
+    # escape (`\u`, `\/`) that hides one.
+    if _may_hold_secret(line.lower()):
+      value, counts = scrub_secrets(value)
+      if counts:
+        report.secrets_by_record_kind.setdefault(
+            kind, collections.Counter()
+        ).update(counts)
+    yield name, line_no, json_values.as_mapping(value)
 
 
 def _flatten(

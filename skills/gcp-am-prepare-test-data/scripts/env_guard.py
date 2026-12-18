@@ -28,7 +28,7 @@ scripts cannot import that package, so the semantics are copied here until
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 import dataclasses
 import pathlib
 import re
@@ -54,6 +54,8 @@ STOP_AND_ASK = (
 DOTENV_FILE_NAMES: tuple[str, ...] = (".env", ".env.local")
 DATABRICKS_ACCOUNT_FILE_NAME = "databricks-account.json"
 _ENVIRONMENTS_FILE_NAME = "environments.yaml"
+_TECHNOLOGIES: tuple[str, ...] = ("databricks", "snowflake")
+_MISSING = object()
 
 _VARIABLE_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _PLACEHOLDER_RE = re.compile(
@@ -77,7 +79,7 @@ _DOUBLE_QUOTED_ESCAPES: Mapping[str, str] = types.MappingProxyType({
     "\\": "\\",
     "$": "$",
 })
-_GCS_BASE_PATH_RE = re.compile(r"gs://[^/\s]+(/\S*)?")
+_GCS_BASE_PATH_RE = re.compile(r"gs://[^/\s,=]+(/[^\s,=]*)?")
 _HOST_SCHEME_RE = re.compile(r"^(?:https?://)+")
 
 
@@ -181,7 +183,11 @@ def _resolve_variables(
       continue
     try:
       text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError) as e:
+    except UnicodeDecodeError as e:
+      # `str(e)` and `from None`: `repr(e)` and `e.object` hold the entire raw
+      # `.env` file buffer.
+      raise EnvironmentGuardError(f"Failed to read {path}: {e}") from None
+    except OSError as e:
       raise EnvironmentGuardError(f"Failed to read {path}: {e}") from e
     resolved.update(parse_dotenv(text, source=str(path)))
   resolved.update(environ)
@@ -281,7 +287,9 @@ def _alias_of(
 class _StrictModel(pydantic.BaseModel):
   """Base model rejecting unknown and snake_case keys."""
 
-  model_config = pydantic.ConfigDict(extra="forbid", str_strip_whitespace=True)
+  model_config = pydantic.ConfigDict(
+      extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+  )
 
 
 class _BaseSystem(_StrictModel):
@@ -402,20 +410,41 @@ class EnvironmentDetail(_BaseEnvironmentDetail):
       )
     return data
 
+  @pydantic.field_validator("systems", mode="before")
+  @classmethod
+  def _validate_system_technologies(cls, value: object) -> object:
+    """Rejects unknown `technology` tags before the discriminated union runs."""
+    if not isinstance(value, Sequence):
+      return value
+    for index, item in enumerate(value):
+      if isinstance(item, Mapping):
+        technology = item.get("technology", _MISSING)
+      else:
+        technology = getattr(item, "technology", _MISSING)
+      # `_TECHNOLOGIES` is a tuple of strings, so unhashable and non-string
+      # values (such as lists or ints) are rejected without raising `TypeError`.
+      if technology is not _MISSING and technology not in _TECHNOLOGIES:
+        raise ValueError(
+            f"systems[{index}].technology must be one of"
+            f" {', '.join(_TECHNOLOGIES)}"
+        )
+    return value
+
   @pydantic.field_validator("systems")
   @classmethod
   def _reject_duplicate_systems(
       cls, systems: list[DatabricksSystem | SnowflakeSystem]
   ) -> list[DatabricksSystem | SnowflakeSystem]:
-    seen: set[tuple[str, str]] = set()
-    for system in systems:
-      key = (system.technology, system.account_id)
-      if key in seen:
+    first_index: dict[tuple[str, str], int] = {}
+    for index, system in enumerate(systems):
+      first = first_index.setdefault(
+          (system.technology, system.account_id), index
+      )
+      if first != index:
         raise ValueError(
-            f"Duplicate system (technology={system.technology!r},"
-            f" accountId={system.account_id!r})"
+            f"Duplicate system: systems[{first}] and systems[{index}] have the"
+            " same technology and accountId"
         )
-      seen.add(key)
     return systems
 
   def databricks_systems(self) -> list[DatabricksSystem]:
@@ -440,6 +469,9 @@ class DatabricksEnvironmentMatch:
 
 class EnvironmentsConfig(pydantic.RootModel[dict[str, EnvironmentDetail]]):
   """Root mapping of environment names to `EnvironmentDetail`."""
+
+  # pydantic takes `hide_input_in_errors` from the model being validated only.
+  model_config = pydantic.ConfigDict(hide_input_in_errors=True)
 
   root: dict[str, EnvironmentDetail]
 
@@ -520,7 +552,10 @@ class BqmsSettings(_StrictModel):
   @classmethod
   def _validate_gcs_base_path(cls, value: str) -> str:
     if not _GCS_BASE_PATH_RE.fullmatch(value):
-      raise ValueError("gcsBasePath must look like 'gs://<bucket>[/<prefix>]'")
+      raise ValueError(
+          "gcsBasePath must look like 'gs://<bucket>[/<prefix>]' without"
+          " whitespace, ',' or '='"
+      )
     return value
 
 
@@ -564,6 +599,9 @@ class GcpEnvironmentsConfig(
     pydantic.RootModel[dict[str, GcpEnvironmentDetail]]
 ):
   """Root mapping of environment names to `GcpEnvironmentDetail`."""
+
+  # See `EnvironmentsConfig.model_config`.
+  model_config = pydantic.ConfigDict(hide_input_in_errors=True)
 
   root: dict[str, GcpEnvironmentDetail]
 
@@ -611,7 +649,11 @@ def _read_environments_yaml(
   """Reads an `environments.yaml` file and interpolates its variables."""
   try:
     text = path.read_text(encoding="utf-8-sig")
-  except (OSError, UnicodeDecodeError) as e:
+  except UnicodeDecodeError as e:
+    # `str(e)` and `from None`: `repr(e)` and `e.object` hold the entire raw
+    # file buffer.
+    raise EnvironmentGuardError(f"Cannot read {path}: {e}") from None
+  except OSError as e:
     raise EnvironmentGuardError(f"Cannot read {path}: {e}") from e
   try:
     raw_data = yaml.safe_load(text)

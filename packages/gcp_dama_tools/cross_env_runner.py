@@ -31,6 +31,7 @@ rerun with `--yes` instead of `--dry_run` once the user approves it.
 
 from collections.abc import Sequence
 import os
+import subprocess
 import sys
 import time
 
@@ -160,6 +161,17 @@ def _poll_databricks_execution(
         is runner_lib.DatabricksLifeCycleState.UNKNOWN
     ):
       logging.info("Databricks execution finished: %s", dbx_status.result_state)
+      if not dbx_status.is_success:
+        if dbx_status.state_message:
+          logging.error(
+              "Databricks run %s state message: %s",
+              dbx_run_id,
+              dbx_status.state_message,
+          )
+        if dbx_status.run_page_url:
+          logging.error(
+              "Databricks run %s URL: %s", dbx_run_id, dbx_status.run_page_url
+          )
       return dbx_status.is_success
     time.sleep(poll_interval_seconds)
 
@@ -291,22 +303,42 @@ def _execute_pipelines(
 def _deploy_and_run(
     target: guard.VerifiedDatabricksTarget, bundle: runner_lib.GeneratedBundle
 ) -> None:
-  """Deploys the Databricks bundle, executes both pipelines, and validates."""
-  runner_lib.deploy_databricks_bundle(
-      bundle_dir=bundle.bundle_dir,
-      databricks_env=target.bundle_target,
-      databricks_profile=target.profile,
-  )
-  if not _execute_pipelines(target, bundle):
-    logging.error("One or both jobs failed.")
-    sys.exit(1)
+  """Deploys the bundle, runs pipelines and validation, then destroys it."""
+  try:
+    runner_lib.deploy_databricks_bundle(
+        bundle_dir=bundle.bundle_dir,
+        databricks_env=target.bundle_target,
+        databricks_profile=target.profile,
+    )
+    if not _execute_pipelines(target, bundle):
+      logging.error("One or both jobs failed.")
+      sys.exit(1)
 
-  if not _run_and_report_validation(
-      validation_config=_VALIDATION_CONFIG.value,
-      bqms_command=_BQMS_COMMAND.value,
-      java_home_flag=_JAVA_HOME.value,
-      artifacts_dir=_ARTIFACTS_DIR.value,
-  ):
+    if not _run_and_report_validation(
+        validation_config=_VALIDATION_CONFIG.value,
+        bqms_command=_BQMS_COMMAND.value,
+        java_home_flag=_JAVA_HOME.value,
+        artifacts_dir=_ARTIFACTS_DIR.value,
+    ):
+      sys.exit(1)
+  finally:
+    try:
+      runner_lib.destroy_databricks_bundle(
+          bundle_dir=bundle.bundle_dir,
+          databricks_env=target.bundle_target,
+          databricks_profile=target.profile,
+      )
+    except (OSError, subprocess.CalledProcessError) as err:
+      logging.error(
+          "Failed to destroy the Databricks bundle in %r: %r",
+          bundle.bundle_dir,
+          err,
+      )
+      destroyed = False
+    else:
+      destroyed = True
+  # Exits only after `finally`, so an error from deployment still propagates.
+  if not destroyed:
     sys.exit(1)
 
 

@@ -26,6 +26,7 @@ import subprocess
 import tempfile
 import time
 
+import pydantic
 import yaml
 
 from . import config_parser
@@ -38,6 +39,31 @@ class BqmsError(RuntimeError):
   """Raised when BQMS metadata translation or output import fails."""
 
 
+def _is_gcs_path_within(path: str, base: str) -> bool:
+  """Returns whether `path` is the GCS path `base` or a path below it.
+
+  Paths are compared segment by segment, so `gs://b/p2` is not below
+  `gs://b/p`, and a path with a `.` or `..` segment is never within `base`.
+
+  Args:
+    path: Path to check.
+    base: Validated `gs://<bucket>[/<prefix>]` path.
+  """
+  if not path.startswith("gs://"):
+    return False
+  segments = path.removeprefix("gs://").rstrip("/").split("/")
+  if "." in segments or ".." in segments:
+    return False
+  base_segments = base.removeprefix("gs://").rstrip("/").split("/")
+  return segments[: len(base_segments)] == base_segments
+
+
+_STOP_AND_ASK = (
+    "Stop and ask the user; do not edit gcp/environments.yaml to get past this"
+    " check."
+)
+
+
 def resolve_bqms_settings(
     project_root: pathlib.Path,
     *,
@@ -45,45 +71,69 @@ def resolve_bqms_settings(
     location: str | None = None,
     gcs_base_path: str | None = None,
 ) -> environments_config.BqmsSettings:
-  """Resolves BQMS settings from CLI flags or `gcp/environments.yaml`.
+  """Resolves BQMS settings from `gcp/environments.yaml` and CLI overrides.
+
+  The settings come from the `bqms` block of the development environment
+  (`development: true` and not `reference: true`), and the overrides cannot
+  leave that environment.
 
   Args:
     project_root: Root directory of the migration project.
-    project: Optional GCP project override from `--project`.
+    project: Optional GCP project override from `--project`; must be the
+      development environment's `project` or `bqms.project`.
     location: Optional BQMS location override from `--location`.
-    gcs_base_path: Optional GCS base path override from `--gcs-base-path`.
+    gcs_base_path: Optional GCS base path override from `--gcs-base-path`; must
+      be the development environment's `gcsBasePath` or a path below it.
 
   Returns:
     Validated BqmsSettings instance.
 
   Raises:
-    BqmsError: If required BQMS settings cannot be resolved.
+    BqmsError: If `gcp/environments.yaml` cannot be read or validated, has no
+      `bqms` block on a development environment, or an override names another
+      project or GCS path.
   """
   try:
-    base_settings = environments_config.get_bqms_settings(project_root)
-  except environments_config.ConfigError as e:
-    if project and gcs_base_path:
-      base_settings = None
-    else:
-      raise BqmsError(
-          f"Cannot resolve BQMS settings from gcp/environments.yaml: {e}"
-      ) from e
-  if base_settings is None:
-    if project and gcs_base_path:
-      return environments_config.BqmsSettings(
-          project=project,
-          location=location or "us",
-          gcsBasePath=gcs_base_path,
-      )
+    config = environments_config.load_gcp_environments(project_root)
+  except (environments_config.ConfigError, pydantic.ValidationError) as e:
     raise BqmsError(
-        "No 'bqms' block configured on a development environment in"
-        " gcp/environments.yaml, and --project/--gcs-base-path were not"
-        " provided."
-    )
-  return environments_config.BqmsSettings(
-      project=project or base_settings.project,
-      location=location or base_settings.location,
-      gcsBasePath=gcs_base_path or base_settings.gcs_base_path,
+        f"Cannot resolve BQMS settings from gcp/environments.yaml: {e}"
+    ) from e
+  # Validation allows at most one environment with a `bqms` block.
+  for env_name, env_detail in config.root.items():
+    bqms = env_detail.bqms
+    if bqms is None or not env_detail.is_writable:
+      continue
+    allowed_projects = sorted({
+        project_id
+        for project_id in (env_detail.project, bqms.project)
+        if project_id
+    })
+    try:
+      resolved = environments_config.BqmsSettings(
+          project=project or bqms.project,
+          location=location or bqms.location,
+          gcsBasePath=gcs_base_path or bqms.gcs_base_path,
+      )
+    except pydantic.ValidationError as e:
+      raise BqmsError(f"Invalid BQMS override: {e}") from e
+    if resolved.project not in allowed_projects:
+      raise BqmsError(
+          f"--project={resolved.project!r} is not a project of development"
+          f" environment {env_name!r} in gcp/environments.yaml (allowed:"
+          f" {', '.join(allowed_projects)}). {_STOP_AND_ASK}"
+      )
+    if not _is_gcs_path_within(resolved.gcs_base_path, bqms.gcs_base_path):
+      raise BqmsError(
+          f"--gcs-base-path={resolved.gcs_base_path!r} must be the gcsBasePath"
+          f" {bqms.gcs_base_path!r} of development environment {env_name!r}"
+          f" or a path below it, without '.' or '..' segments. {_STOP_AND_ASK}"
+      )
+    return resolved
+  raise BqmsError(
+      "No 'bqms' block configured on a development environment (development:"
+      " true and not reference: true) in gcp/environments.yaml."
+      f" {_STOP_AND_ASK}"
   )
 
 

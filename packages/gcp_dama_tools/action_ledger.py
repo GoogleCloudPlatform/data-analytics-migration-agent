@@ -19,13 +19,17 @@ reconstructing the state and history of migration artifacts.
 """
 
 from collections.abc import Mapping
+import contextlib
 import dataclasses
 import datetime
 import enum
+import errno
 import json
+import os
 import pathlib
 import re
-from typing import Any, Iterator
+import stat
+from typing import Any, Iterator, TextIO, cast
 import uuid
 
 import pydantic
@@ -148,9 +152,10 @@ def log_action(
 
   Raises:
       ValueError: If `agent_id` is empty or contains other characters, if the
-          artifact path cannot be safely resolved within the project root, or
-          if the agent's ledger file resolves outside the ledger root (for
-          example through a symlink).
+          artifact path cannot be safely resolved within the project root, if
+          the ledger root is a symlink, if the agent's ledger file resolves
+          outside the ledger root, or if the agent's ledger file is a symlink
+          or an existing non-regular file.
   """
   _validate_identifier(agent_id, "agent_id")
   artifact: pathlib.Path = _resolve_artifact_path(artifact)
@@ -166,15 +171,61 @@ def log_action(
 
   log_dir: pathlib.Path = _get_artifact_log_dir(artifact)
   log_file_path: pathlib.Path = log_dir / f"{agent_id}.jsonl"
-  ledger_root: pathlib.Path = _get_ledger_root().resolve()
-  if not log_file_path.resolve().is_relative_to(ledger_root):
-    raise ValueError(
-        f"Ledger file '{log_file_path}' resolves outside '{ledger_root}'"
-    )
+  _resolve_within_ledger_root(log_file_path, label="Ledger file")
   log_dir.mkdir(parents=True, exist_ok=True)
 
-  with open(log_file_path, "a", encoding="utf-8") as f:
+  with _open_regular_ledger_file(
+      log_file_path,
+      mode="a",
+      flags=os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+  ) as f:
     f.write(json.dumps(dataclasses.asdict(log_entry), cls=PathEncoder) + "\n")
+
+
+def _resolve_within_ledger_root(
+    path: pathlib.Path, *, label: str
+) -> pathlib.Path:
+  """Resolves `path` and rejects symlinked ledger roots, ancestors, or escapes."""
+  # Unresolved on purpose: resolving would follow a symlinked ledger root.
+  ledger_root: pathlib.Path = _get_ledger_root()
+  resolved: pathlib.Path = path.resolve()
+  if ledger_root.is_symlink() or not resolved.is_relative_to(ledger_root):
+    raise ValueError(f"{label} '{path}' resolves outside '{ledger_root}'")
+  current: pathlib.Path = ledger_root
+  for part in path.relative_to(ledger_root).parts:
+    current = current / part
+    if current.is_symlink():
+      if current == path and label == "Ledger file":
+        raise ValueError(f"Ledger file '{path}' is not a regular file")
+      raise ValueError(f"{label} '{path}' traverses a symlink at '{current}'")
+  return resolved
+
+
+@contextlib.contextmanager
+def _open_regular_ledger_file(
+    path: pathlib.Path, *, mode: str, flags: int
+) -> Iterator[TextIO]:
+  """Opens `path` without following symlinks and requires a regular file."""
+  if path.is_symlink():
+    raise ValueError(f"Ledger file '{path}' is not a regular file")
+  open_flags: int = (
+      flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd: int = os.open(path, open_flags, 0o666)
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
+      raise ValueError(f"Ledger file '{path}' is not a regular file") from exc
+    raise
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      raise ValueError(f"Ledger file '{path}' is not a regular file")
+    file_obj: TextIO = cast(TextIO, os.fdopen(fd, mode, encoding="utf-8"))
+  except BaseException:
+    os.close(fd)
+    raise
+  with file_obj:
+    yield file_obj
 
 
 _WHITESPACE_REGEX: re.Pattern[str] = re.compile(r"\s*")
@@ -184,7 +235,7 @@ def _decode_log_file(log_file: pathlib.Path) -> Iterator[ActionLogEntry]:
   """Decodes all action log entries from a single JSONL file."""
   decoder: json.JSONDecoder = json.JSONDecoder()
 
-  with log_file.open("r", encoding="utf-8") as f:
+  with _open_regular_ledger_file(log_file, mode="r", flags=os.O_RDONLY) as f:
     content: str = f.read()
 
     idx: int = 0
@@ -222,10 +273,14 @@ def get_history(artifact: pathlib.Path) -> list[ActionLogEntry]:
   Raises:
       NotADirectoryError: If the computed ledger log path exists but is hijacked
           by a regular file instead of a directory.
-      ValueError: If the artifact path escapes the bounds of the project root.
+      ValueError: If the artifact path escapes the bounds of the project root,
+          if the ledger root is a symlink, if the artifact's ledger directory
+          resolves outside the ledger root, or if a ledger file in it is a
+          symlink or is not a regular file.
   """
   artifact: pathlib.Path = _resolve_artifact_path(artifact)
   log_dir: pathlib.Path = _get_artifact_log_dir(artifact)
+  _resolve_within_ledger_root(log_dir, label="Ledger directory")
 
   if not log_dir.exists():
     return []

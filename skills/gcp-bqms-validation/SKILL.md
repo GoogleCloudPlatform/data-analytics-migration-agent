@@ -128,9 +128,51 @@ run validate migration/validation-config-{source-env}-{dest-env}.yaml --schema
     **gcloud CLI** (authenticated), and network access to the source database
     (Databricks JDBC `443` or `<account>.snowflakecomputing.com:443`) and GCP
     APIs.
--   Verify if the `run` command is available in the workspace or paths. If not,
-    download the latest `standalone` package from the `bqms-validation-prod`
-    Artifact Registry project. Run this block as a single shell command:
+-   Verify if the `run` command is available in the workspace or paths. If it is
+    not, choose one of the install paths below based on what the user provides.
+-   **Pinned install** (required for production, regulated, or egress-restricted
+    environments): use it when the user provides an approved
+    `VALIDATION_VERSION` and its SHA-256 digest (`APPROVED_SHA256`) recorded
+    during their own release vetting. Never look up the expected digest yourself
+    from `bqms-validation-prod` or any other registry you download the archive
+    from, because a digest from the download source cannot detect a tampered
+    archive. If such an environment has no approved version and digest, ask the
+    user for them instead of installing the latest version. Verify the digest
+    before unzipping (on macOS, substitute `shasum -a 256 -c -` for
+    `sha256sum --strict -c -`):
+
+    ```bash
+    VALIDATION_VERSION="<approved-version>"
+    APPROVED_SHA256="<approved-64-hex-sha256>"
+    gcloud artifacts generic download \
+      --project=bqms-validation-prod --location=us-west1 --repository=prod \
+      --package=standalone --version="${VALIDATION_VERSION}" --destination="." && \
+    printf '%s  %s\n' "${APPROVED_SHA256}" "bqms-validation-standalone.zip" | sha256sum --strict -c - && \
+    unzip bqms-validation-standalone.zip -d bqms-validation && cd bqms-validation
+    ```
+
+    If the user mirrors the archive in an internal Cloud Storage bucket or
+    Artifact Registry repository, replace the
+    `gcloud artifacts generic download` step with a download from that mirror
+    (for Artifact Registry, use the mirror's `--project`, `--location`, and
+    `--repository`) and keep the same checksum check before `unzip`, for
+    example:
+
+    ```bash
+    gcloud storage cp "gs://<mirror-bucket>/<path>/bqms-validation-standalone.zip" .
+    ```
+
+    If the user asks how to obtain `APPROVED_SHA256`, tell them to record it
+    during release vetting, for example with `gcloud artifacts files list
+    --project=bqms-validation-prod --location=us-west1 --repository=prod
+    --package=standalone --version=<version> --flatten=hashes
+    --filter='name~":bqms-validation-standalone\.zip$" AND hashes.type=SHA256'
+    --format='value(hashes.value)'`, but never run it yourself to fill in
+    `APPROVED_SHA256` during an install.
+
+-   **Development workstation latest install** (non-production only, when the
+    user provides no approved version and digest): download the latest
+    `standalone` package from `bqms-validation-prod` in a single shell command:
 
     ```bash
     VALIDATION_VERSION=$(gcloud artifacts versions list \
@@ -145,10 +187,11 @@ run validate migration/validation-config-{source-env}-{dest-env}.yaml --schema
 
 Work with the user to choose an install location (e.g. `~/bin/bqms-validation`)
 and add `run` to `$PATH`. Check the version with `run --version`, and upgrade an
-existing installation in place (configuration, state, and `drivers/` preserved)
-with `run update --latest`. Do not run `run update` on a CLI that was installed
-for you (e.g. a pre-staged `bin/run` wrapper or read-only install directory);
-use it as is and tell the user if it is too old.
+existing development installation in place (configuration, state, and `drivers/`
+preserved) with `run update --latest`. Do not run `run update` on a CLI that was
+installed for you (e.g. a pre-staged `bin/run` wrapper or read-only install
+directory) or in locked-down environments; use it as is and tell the user if it
+is too old.
 
 > [!WARNING] Installations downloaded from the legacy `bqms-datavalidation`
 > project (for example `0.4.3`) update from that legacy project, which stops at

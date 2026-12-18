@@ -120,8 +120,12 @@ command.
     `--dump` of another account fails the build.
 -   **`--project`**, **`--location`**, **`--gcs-base-path`**: Optional BQMS
     overrides for `--technology snowflake` (defaulting to the `bqms` block on
-    the development environment in `gcp/environments.yaml`). Each run uploads
-    the staged dump and configs to
+    the development environment in `gcp/environments.yaml`). `--project` must be
+    the development environment's `project` or `bqms.project`, `--gcs-base-path`
+    must be its `gcsBasePath` or a path below it, and `gcp/environments.yaml`
+    with that `bqms` block is required. If `build` refuses an override or
+    missing block, stop and ask the user; do not edit `gcp/environments.yaml` to
+    get past the check. Each run uploads the staged dump and configs to
     `{gcsBasePath}/tablemap/snowflake/{namespace}/{UTC timestamp}/in/` and BQMS
     writes to `.../out/`; tablemap keeps these objects as the record of the run,
     so give the bucket an Object Lifecycle Management delete rule (for example

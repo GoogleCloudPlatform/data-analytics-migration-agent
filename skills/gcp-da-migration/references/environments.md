@@ -49,23 +49,29 @@ into `source/environments.yaml`.
 Each file is a YAML mapping where each environment name maps to a block with the
 following fields:
 
--   **`dataset`** (`string`, required): Name of the dataset or data copy (or
-    `""` if none).
+-   **`dataset`** (`string`, optional, defaults to `""`): Name of the dataset or
+    data copy (`""` if none).
 -   **`development`** (`boolean`, optional): Set to `true` if the environment is
     writable and used for development and testing. Defaults to `false`.
 -   **`reference`** (`boolean`, optional): Set to `true` if the environment
     serves as the read-only source of truth for metadata and code dumps.
     Defaults to `false`. **At most one environment** per file may set
     `reference: true`.
--   **Which environments the agent may change**: the agent runs DDL (`CREATE`,
-    `ALTER`, `DROP`, `TRUNCATE`, `bq mk`, `bq rm`) and DML only in an
-    environment that has `development: true` and does not have
-    `reference: true`. Every other environment, including one that sets neither
-    flag (such as QA or staging), is read-only for the agent: other people and
-    pipelines rely on its data, and the agent cannot undo a change there.
-    Production and the other non-development environments change only through
-    the customer's CI/CD, so for them the agent hands over files (such as the
-    DDL files under `gcp/ddl/`) instead of applying them.
+-   **Which environments the agent may access or change** (the single definition
+    that the other skill files point to): only an environment that has
+    `development: true` and does not have `reference: true` gets live agent
+    access. There, the agent may use a Databricks CLI `profile` and other
+    credentials, run DDL (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `bq mk`,
+    `bq rm`) and DML, run live discovery (`dbx-dump`,
+    `gcp-dama-fetch-table-tags`) and other live Databricks CLI or API calls, and
+    run tests and validation. Every other environment (QA, staging,
+    `reference: true`, and production) gets no agent credentials and no live
+    agent calls, and its entries in these files stay metadata-only. Its source
+    metadata and code arrive as a reviewed, administrator-run offline dump
+    (Track A in `databricks_discovery.md`), and it changes only through the
+    customer's CI/CD: hand over generated files (such as the DDL files under
+    `gcp/ddl/` and Level 4–5 validation configs) instead of applying or running
+    them.
 -   **Source-only fields (`source/environments.yaml`)**:
     -   **`systems`** (`list`, required on every source environment, at least
         one entry): The source systems (accounts) of the environment. Each entry
@@ -79,7 +85,10 @@ following fields:
             It is used as a directory name, so it must not contain `/` or `\`.
         -   Only on `technology: databricks` entries:
             -   **`profile`** (`string`, optional): Databricks CLI profile used
-                for this account.
+                for this account. Set `profile` **only** on the development
+                environment (see the access rule above); omit it on every other
+                environment, whose discovery uses an offline, administrator-run
+                dump.
             -   **`validationCatalogSuffix`** (`string`, optional): Catalog
                 suffix (such as `"_test"` or `"_dev"`) appended during
                 Databricks baseline validation routing in development
@@ -96,7 +105,6 @@ following fields:
           systems:
           - technology: databricks
             accountId: "00000000-0000-0000-0000-000000000000"
-            profile: prod-profile
           - technology: snowflake
             accountId: "myorg-myaccount"
         ```
@@ -198,8 +206,9 @@ When setting up or verifying `source/environments.yaml`:
     -   At least one **development** environment (`development: true`) for
         testing pipelines.
     -   One **reference** environment (`reference: true`, typically production
-        or pre-production) as a read-only source for metadata and code dumps. At
-        most one environment may set `reference: true`.
+        or pre-production) whose offline, administrator-run dump is the source
+        of truth for metadata and code. At most one environment may set
+        `reference: true`.
 3.  If `source/environments.yaml` does not exist, ask the user which source
     environments they have (suggesting development and production) and which
     `dataset` each contains:
@@ -210,8 +219,9 @@ When setting up or verifying `source/environments.yaml`:
 4.  For each environment, ask the user which source systems it contains and add
     one `systems` entry per system with its `technology` (`databricks` or
     `snowflake`) and `accountId`. Every source environment needs at least one
-    system. For Databricks systems, also ask for the Databricks CLI `profile`
-    (inspect configured profiles via `databricks auth profiles -o json` and
+    system. For the development environment's Databricks system, also ask for
+    the Databricks CLI `profile` (omit `profile` on every other environment;
+    inspect configured profiles via `databricks auth profiles -o json` and
     `databricks auth describe --profile <name>` per Ground Rule 5 in
     `SKILL.md`). Prefer a single Databricks system per environment: tools that
     look up a Databricks system by environment name fail when an environment
@@ -253,9 +263,10 @@ When setting up or verifying `source/environments.yaml`:
 ## 5. Setting Up GCP Destination Environments (`gcp/environments.yaml`)
 
 1.  Ensure `gcp/environments.yaml` exists and defines at least one writable
-    development environment (`development: true`), plus an optional readable
-    reference/production environment for comparing outputs. Set `project` on
-    every environment in `gcp/environments.yaml` (see §2); on the development
+    development environment (`development: true`), plus metadata-only entries
+    for non-development environments (QA, staging, reference/production) without
+    granting the agent credentials for them (§2). Set `project` on every
+    environment in `gcp/environments.yaml` (see §2); on the development
     environment it may be omitted if its `bqms` block already names it. Both
     `gcp-dama-cross-env-runner` and the test-data loader require `project` on
     every non-development environment (QA, staging, production) so they can
@@ -272,9 +283,7 @@ When setting up or verifying `source/environments.yaml`:
 ## 6. BigQuery Dataset Location Alignment Rule
 
 The steps below create datasets with `bq mk`. Run this only in the development
-environment (`development: true` and not `reference: true`); every other
-environment is read-only for the agent and changes only through the customer's
-CI/CD (see §2). Datasets in the other environments are created by CI/CD or
+environment (§2). Datasets in the other environments are created by CI/CD or
 Terraform, so record the location each dataset needs in the handover.
 
 When creating target datasets in BigQuery:

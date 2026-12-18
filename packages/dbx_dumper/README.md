@@ -21,7 +21,7 @@ Install the wheel into a virtual environment of its own. With
 ```shell
 uv venv ~/dbx-dumper/venv --python 3.11
 uv pip install --python ~/dbx-dumper/venv/bin/python \
-  dbx_dumper-0.1.5-py3-none-any.whl
+  dbx_dumper-0.1.6-py3-none-any.whl
 ~/dbx-dumper/venv/bin/dbx-dump --help
 ```
 
@@ -29,7 +29,7 @@ or with the standard library alone, if `uv` is not available:
 
 ```shell
 python3 -m venv ~/dbx-dumper/venv
-~/dbx-dumper/venv/bin/pip install dbx_dumper-0.1.5-py3-none-any.whl
+~/dbx-dumper/venv/bin/pip install dbx_dumper-0.1.6-py3-none-any.whl
 ~/dbx-dumper/venv/bin/dbx-dump --help
 ```
 

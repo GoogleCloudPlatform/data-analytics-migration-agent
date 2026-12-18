@@ -40,14 +40,14 @@ compaction or in a subagent), including for `dbx-dump` `WARN` lines and
 
 ## Ground rules
 
--   **DDL and DML only in the development environment**: this covers DDL
-    (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `bq mk`, `bq rm`) and DML. Run this
-    only in the development environment (`development: true` and not
-    `reference: true`); every other environment is read-only for the agent and
-    changes only through the customer's CI/CD (see
-    `gcp-da-migration/references/environments.md`). The other environments get
-    the DDL files under `gcp/ddl/` through CI/CD, as `jobs_migration.md`
-    describes.
+-   **Development-only live access and mutations**: Run DDL (`CREATE`, `ALTER`,
+    `DROP`, `TRUNCATE`, `bq mk`, `bq rm`), DML, live discovery (`dbx-dump`,
+    `gcp-dama-fetch-table-tags`), and other live Databricks CLI or API calls
+    only in the development environment, as defined in
+    `gcp-da-migration/references/environments.md` §2. Read every other
+    environment from its offline dump; those environments get the DDL files
+    under `gcp/ddl/` through CI/CD, as `jobs_migration.md` describes.
+
 ## Databricks source system directory structure
 
 1.  A Databricks environment is equivalent to a Databricks account. Under
@@ -158,8 +158,10 @@ each workspace and metastore if you need it.
 
 ## Navigating Databricks account using Databricks CLI
 
-Once you determined specific Workspace you need to connect to, you can use
-Databricks CLI parameter `--profile` to connect to the relevant Workspace. The
+Use the Databricks CLI **only** against the development workspace
+(`gcp-da-migration/references/environments.md` §2); for every other environment,
+inspect the local offline dump instead. Once you determine the development
+workspace you need to connect to, pass `--profile` to connect to it. The
 workspace host should match the host in
 `source/[Environment-Name]/databricks/[Account-ID]/databricks-account.json`
 file.
@@ -296,12 +298,13 @@ jq '."<region>"."<workspace>"."<notebook_id>"' source/<environment>/databricks/<
 
 ## Job Dependency Discovery
 
-Use this tool when a live Databricks CLI profile is available and you need
-recursive `%run` or Python import code dependencies of a Databricks job the user
-explicitly asked to plan or migrate (or a new job added to an existing plan). It
-calls the live Databricks workspace with the user's profile, so during offline
-or dump-only Phase 2 planning—and for related jobs found through
-`jobs_lineage.json`—rely on the dumped `jobs/[job-id].json` task paths, local
+Use this tool only when a live Databricks CLI profile for the development
+environment (`gcp-da-migration/references/environments.md` §2) is available and
+you need recursive `%run` or Python import code dependencies of a Databricks job
+the user explicitly asked to plan or migrate (or a new job added to an existing
+plan). It calls the live Databricks workspace with that profile. For every other
+environment, offline/dump-only Phase 2 planning, and related jobs found through
+`jobs_lineage.json`, rely on the dumped `jobs/[job-id].json` task paths, local
 dumped `code/`, and `gcp-dama-get-job-table-lineage`. On a targeted warm-resume
 update to an existing plan with no new jobs or code artifacts added, you may
 skip re-running this tool and reuse the existing plan's dependency list.
@@ -333,8 +336,8 @@ or step—during Phase 2 planning, do not preload Phase 3/4 references, or Phase
 2.  Databricks jobs migration (`jobs_migration.md`) — when Databricks jobs are
     in scope (including jobs added from `jobs_lineage.json`), read Steps 1–2
     during Phase 2 (for `gcp-dama-get-job-table-lineage` and job-planning and
-    approval rules; run `gcp-dama-resolve-job-dependencies` only when a live
-    Databricks profile is available for jobs the user explicitly asked to plan
+    approval rules; run `gcp-dama-resolve-job-dependencies` only under the Job
+    Dependency Discovery rule above, for jobs the user explicitly asked to plan
     or migrate) and defer Step 0 and Steps 3–10 until Phase 3/4 Cloud Composer
     execution; skip it only when no jobs are in scope after checking
     `jobs_lineage.json`, or for warm-resume edits reusing existing lineage.

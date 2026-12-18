@@ -24,7 +24,7 @@ Variable interpolation (`${NAME}`, `${NAME:-default}`, `$$`) and dotenv loading
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 import pathlib
 import re
@@ -48,7 +48,8 @@ ConfigReadError = variables.ConfigReadError
 ConfigSyntaxError = variables.ConfigSyntaxError
 UndefinedVariableError = variables.UndefinedVariableError
 
-_GCS_BASE_PATH_RE = re.compile(r"gs://[^/\s]+(/\S*)?")
+_GCS_BASE_PATH_RE = re.compile(r"gs://[^/\s,=]+(/[^\s,=]*)?")
+_MISSING = object()
 
 
 class InvalidEnvironmentConfigError(ConfigError):
@@ -61,9 +62,10 @@ def _validate_path_segment(value: str, field_name: str) -> str:
   if not stripped:
     raise ValueError(f"{field_name} must not be empty")
   if stripped in (".", "..") or "/" in stripped or "\\" in stripped:
+    # The value is left out: it can come from a `${NAME}` variable.
     raise ValueError(
-        f"{field_name} must be a single path segment without '/' or '\\',"
-        f" got {value!r}"
+        f"{field_name} must be a single path segment: not '.' or '..', and"
+        " without '/' or '\\'"
     )
   return stripped
 
@@ -80,7 +82,12 @@ def _alias_of(
 class _StrictModel(pydantic.BaseModel):
   """Base model rejecting unknown and snake_case keys."""
 
-  model_config = pydantic.ConfigDict(extra="forbid", str_strip_whitespace=True)
+  # Values can come from `${NAME}` variables, that is from `.env` files or the
+  # process environment, so `str()` and `repr()` of a `ValidationError` leave
+  # them out. `errors()` and `json()` still return them.
+  model_config = pydantic.ConfigDict(
+      extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True
+  )
 
 
 class _BaseSystem(_StrictModel):
@@ -178,8 +185,8 @@ class BqmsSettings(_StrictModel):
   def _validate_gcs_base_path(cls, value: str) -> str:
     if not _GCS_BASE_PATH_RE.fullmatch(value):
       raise ValueError(
-          "gcsBasePath must look like 'gs://<bucket>[/<prefix>]', got"
-          f" {value!r}"
+          "gcsBasePath must look like 'gs://<bucket>[/<prefix>]' without"
+          " whitespace, ',' or '='"
       )
     return value
 
@@ -241,20 +248,49 @@ class EnvironmentDetail(_BaseEnvironmentDetail):
       )
     return data
 
+  @pydantic.field_validator("systems", mode="before")
+  @classmethod
+  def _validate_system_technologies(cls, value: object) -> object:
+    """Rejects unknown `technology` tags before the discriminated union runs.
+
+    Pydantic's `UnionTagInvalid` embeds the raw tag inside its message text,
+    which `hide_input_in_errors=True` does not suppress. Checked here (rather
+    than via `BeforeValidator` on `SourceSystem`) so the `pydantic>=2.0.0` floor
+    holds without relying on the v2.0.3 discriminated-union fix, and inspecting
+    attributes covers Pydantic's `from_attributes=True` default on tagged
+    unions.
+    """
+    if not isinstance(value, Sequence):
+      return value
+    for index, item in enumerate(value):
+      if isinstance(item, Mapping):
+        technology = item.get("technology", _MISSING)
+      else:
+        technology = getattr(item, "technology", _MISSING)
+      # `TECHNOLOGIES` is a tuple of strings, so unhashable and non-string
+      # values (such as lists or ints) are rejected without raising `TypeError`.
+      if technology is not _MISSING and technology not in TECHNOLOGIES:
+        raise ValueError(
+            f"systems[{index}].technology must be one of"
+            f" {', '.join(TECHNOLOGIES)}"
+        )
+    return value
+
   @pydantic.field_validator("systems")
   @classmethod
   def _reject_duplicate_systems(
       cls, systems: list[AnySourceSystem]
   ) -> list[AnySourceSystem]:
-    seen: set[tuple[str, str]] = set()
-    for system in systems:
-      key = (system.technology, system.account_id)
-      if key in seen:
+    first_index: dict[tuple[str, str], int] = {}
+    for index, system in enumerate(systems):
+      first = first_index.setdefault(
+          (system.technology, system.account_id), index
+      )
+      if first != index:
         raise ValueError(
-            f"Duplicate system (technology={system.technology!r},"
-            f" accountId={system.account_id!r})"
+            f"Duplicate system: systems[{first}] and systems[{index}] have the"
+            " same technology and accountId"
         )
-      seen.add(key)
     return systems
 
   def systems_of(self, technology: Technology) -> list[AnySourceSystem]:
@@ -308,6 +344,10 @@ class GcpEnvironmentsConfig(
     pydantic.RootModel[dict[str, GcpEnvironmentDetail]]
 ):
   """Root mapping of environment names to `GcpEnvironmentDetail`."""
+
+  # pydantic takes `hide_input_in_errors` from the model being validated only,
+  # so the root models repeat `_StrictModel`'s setting.
+  model_config = pydantic.ConfigDict(hide_input_in_errors=True)
 
   root: dict[str, GcpEnvironmentDetail]
 
@@ -367,6 +407,9 @@ class DatabricksEnvironmentMatch:
 
 class EnvironmentsConfig(pydantic.RootModel[dict[str, EnvironmentDetail]]):
   """Root mapping configuration of environment names to `EnvironmentDetail`."""
+
+  # See `GcpEnvironmentsConfig.model_config`.
+  model_config = pydantic.ConfigDict(hide_input_in_errors=True)
 
   root: dict[str, EnvironmentDetail]
 
@@ -480,6 +523,10 @@ def _read_and_interpolate_yaml(
   """Reads an `environments.yaml` file and interpolates `${NAME}` variables."""
   try:
     text = path.read_text(encoding="utf-8-sig")
+  except UnicodeDecodeError as e:
+    # `str(e)` and `from None`: `repr(e)` and `e.object` hold the entire raw
+    # file buffer.
+    raise ConfigReadError(f"{path} is not valid UTF-8: {e}") from None
   except OSError as e:
     raise ConfigReadError(f"Failed to read {path}") from e
   try:
@@ -878,3 +925,87 @@ def resolve_databricks_environment(
         f" {name_or_profile!r}"
     )
   return project_root, config, match
+
+
+def resolve_development_gcp_project(
+    gcp_config: GcpEnvironmentsConfig,
+    gcp_env: str | None = None,
+    *,
+    flag_name: str = "--gcp-env",
+    not_writable_suffix: str = "",
+) -> tuple[str, str]:
+  """Resolves a writable GCP environment and proves its project is dev-only.
+
+  Args:
+    gcp_config: Validated `gcp/environments.yaml` configuration.
+    gcp_env: Explicit environment name; when `None`, selects the single
+      environment with `development: true` and not `reference: true`.
+    flag_name: CLI flag name shown in the ambiguity error message.
+    not_writable_suffix: Optional guidance appended when the selected
+      environment is not writable.
+
+  Returns:
+    A `(environment_name, project_id)` tuple.
+
+  Raises:
+    ValueError: If the environment cannot be chosen, does not exist, is not a
+      development environment, has no project (`project` or `bqms.project`), if
+      any non-development environment omits `project`, or if any
+      non-development environment shares the same project.
+  """
+  if gcp_env is not None:
+    env_name = gcp_env
+  else:
+    writable = [
+        name for name, detail in gcp_config.root.items() if detail.is_writable
+    ]
+    if len(writable) != 1:
+      raise ValueError(
+          "Expected exactly one development GCP environment (development: true"
+          " and not reference: true) in gcp/environments.yaml, found"
+          f" {len(writable)} ({', '.join(writable) or 'none'}); pass"
+          f" {flag_name} to choose one."
+      )
+    env_name = writable[0]
+  detail = gcp_config.root.get(env_name)
+  if detail is None:
+    raise ValueError(
+        f"GCP environment {env_name!r} is not in gcp/environments.yaml."
+    )
+  if not detail.is_writable:
+    suffix = f" {not_writable_suffix}" if not_writable_suffix else ""
+    raise ValueError(
+        f"GCP environment {env_name!r} is not a development environment"
+        f" (development={detail.development}, reference={detail.reference})."
+        f"{suffix}"
+    )
+  project = detail.resolved_project
+  if not project:
+    raise ValueError(
+        f"GCP environment {env_name!r} sets neither project nor bqms.project"
+        " in gcp/environments.yaml."
+    )
+  missing_project = sorted(
+      other_name
+      for other_name, other in gcp_config.root.items()
+      if not other.is_writable and other.resolved_project is None
+  )
+  if missing_project:
+    raise ValueError(
+        "Non-development GCP environment(s)"
+        f" {', '.join(missing_project)} in gcp/environments.yaml do not set"
+        " project, so it cannot be verified that the development GCP project"
+        " is not shared with them."
+    )
+  shared_with = sorted(
+      other_name
+      for other_name, other in gcp_config.root.items()
+      if not other.is_writable and other.resolved_project == project
+  )
+  if shared_with:
+    raise ValueError(
+        f"GCP project {project!r} is also used by non-development"
+        f" environment(s) {', '.join(shared_with)}, so it cannot be proven to"
+        " be development-only."
+    )
+  return env_name, project

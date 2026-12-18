@@ -351,10 +351,12 @@ def _run_databricks_cli(
     operation: str,
 ) -> str | None:
   """Executes a Databricks CLI command, returning stdout or None on failure."""
+  # Callers put `--` before positional values (job IDs, workspace paths) so
+  # leading-dash values are not parsed as flags. `--profile=<name>` keeps the
+  # flag and value in one argument without relying on pflag's two-token parsing.
   command: list[str] = [
       "databricks",
-      "--profile",
-      databricks_profile,
+      f"--profile={databricks_profile}",
       *args,
   ]
   try:
@@ -387,7 +389,7 @@ def list_workspace_recursive(
   """
   normalized_path: str = path.removeprefix(_WORKSPACE_PREFIX) or "/"
   output: str | None = _run_databricks_cli(
-      ["workspace", "list", normalized_path, "-o", "json"],
+      ["workspace", "list", "-o", "json", "--", normalized_path],
       databricks_profile=databricks_profile,
       operation=f"Listing workspace path {normalized_path}",
   )
@@ -441,7 +443,7 @@ def fetch_job_initial_notebooks(
     List of initial notebook and Python task workspace paths.
   """
   output: str | None = _run_databricks_cli(
-      ["jobs", "get", job_id, "-o", "json"],
+      ["jobs", "get", "-o", "json", "--", job_id],
       databricks_profile=databricks_profile,
       operation=f"Fetching job details for {job_id}",
   )
@@ -502,11 +504,12 @@ def download_notebook_source(
             [
                 "workspace",
                 "export",
-                path.removeprefix(_WORKSPACE_PREFIX),
                 "--file",
                 str(temp_file),
                 "--format",
                 "SOURCE",
+                "--",
+                path.removeprefix(_WORKSPACE_PREFIX),
             ],
             databricks_profile=databricks_profile,
             operation=f"Exporting notebook {path}",

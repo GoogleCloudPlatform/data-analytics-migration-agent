@@ -80,9 +80,11 @@ read and follow the instructions in
         (`ipCidrRange`).
     -   **Delta Lake Spark Packages**: When running workloads that read or write
         Delta Lake format tables on Dataproc Serverless, you MUST configure the
-        Delta Lake Maven package, Delta Spark extension, and Delta Catalog in
-        Spark properties (e.g., via `--properties` flag or
-        `runtime_config.properties`).
+        Delta Spark extension and Delta Catalog in Spark properties (e.g., via
+        `--properties` flag or `runtime_config.properties`) and provide the
+        Delta Lake JARs: by default through `spark.jars.packages` (see the
+        mapping below), or through a user-provided source (see **Pre-staged
+        JARs, Custom Images & Internal Mirrors**).
         -   **Version & Scala Mapping**:
             -   **Dataproc Serverless 2.1** (Spark 3.4.x / Scala 2.12):
                 `spark.jars.packages=io.delta:delta-spark_2.12:2.4.0`
@@ -93,6 +95,23 @@ read and follow the instructions in
         -   **Required Spark Extensions & Catalog**:
             -   `spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension`
             -   `spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog`
+        -   **Pre-staged JARs, Custom Images & Internal Mirrors**:
+            `spark.jars.packages` resolves `io.delta:delta-spark_*` and its
+            transitive dependencies from Maven Central at job startup without
+            hash verification. When the user or the project's environment
+            configuration (for example `gcp/<env>/instructions.md` or
+            `gcp/infrastructure/` in an Agentic Migrations project) provides
+            pre-staged Delta Lake JAR Cloud Storage URIs, a custom Dataproc
+            container image that includes Delta Lake, or a custom
+            `spark.jars.ivySettings` file for an internal Maven mirror, use it
+            and omit `spark.jars.packages`: pass the JAR URIs via `--jars` /
+            `pyspark_batch.jar_file_uris`, the image via `--container-image` /
+            `runtime_config.container_image`, or the Ivy settings via
+            `spark.jars.ivySettings` (`spark.jars.repositories` alone neither
+            disables the Maven Central fallback nor authenticates to a private
+            Artifact Registry Maven repository). Otherwise keep the default
+            `spark.jars.packages`, and suggest pre-staging verified JARs to the
+            user for production or egress-restricted environments.
     -   **Lakehouse Runtime Catalog (formerly BigLake Iceberg REST Catalog)**
         (`targetFormat: iceberg`, Dataproc Serverless 2.3.10+):
         -   Set

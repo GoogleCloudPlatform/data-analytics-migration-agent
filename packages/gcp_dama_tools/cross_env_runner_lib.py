@@ -17,8 +17,8 @@
 Provides the core operations used by the `cross_env_runner` agent skill script
 to verify that a Databricks job migrated to Google Cloud Composer (Airflow) and
 BigQuery produces identical data outputs:
-  1. Databricks Asset Bundle (DAB) synthesis, deployment, job triggering, and
-     run status polling via the Databricks CLI.
+  1. Databricks Asset Bundle (DAB) synthesis, deployment, job triggering, run
+     status polling, and teardown via the Databricks CLI.
   2. Cloud Composer synchronous `dags test` execution (keeping scheduled DAGs
      paused so unpausing never fires catch-up runs) and CLI helpers via
      `gcloud`.
@@ -28,7 +28,8 @@ BigQuery produces identical data outputs:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
+import copy
 import dataclasses
 import enum
 import glob
@@ -119,10 +120,14 @@ class DatabricksRunStatus:
   Attributes:
     life_cycle_state: Lifecycle state of the run.
     result_state: Result state of the run, or None if still running.
+    state_message: Optional status message returned by Databricks.
+    run_page_url: Optional URL to the Databricks run page.
   """
 
   life_cycle_state: DatabricksLifeCycleState
   result_state: DatabricksResultState | None = None
+  state_message: str | None = None
+  run_page_url: str | None = None
 
   @property
   def is_completed(self) -> bool:
@@ -136,6 +141,37 @@ class DatabricksRunStatus:
         self.life_cycle_state == DatabricksLifeCycleState.TERMINATED
         and self.result_state == DatabricksResultState.SUCCESS
     )
+
+
+# The job name is also the bundle resource key passed directly after
+# `databricks bundle run` (without `--`, because `bundle run` executes words
+# after `--` as a local command), so `clean_job_definition` keeps only ASCII
+# letters, digits and underscores, never starts with a digit, and replaces
+# all-underscore names with `migrated_job`.
+_BUNDLE_KEY_UNSAFE_CHAR_REGEX: re.Pattern[str] = re.compile(r"[^A-Za-z0-9_]")
+_BUNDLE_KEY_REGEX: re.Pattern[str] = re.compile(
+    r"[A-Za-z][A-Za-z0-9_]*|_+[A-Za-z0-9][A-Za-z0-9_]*"
+)
+
+
+def _bundle_command(
+    subcommand: str,
+    *args: str,
+    databricks_env: str,
+    databricks_profile: str,
+    extra_flags: Sequence[str] = (),
+) -> list[str]:
+  """Returns a `databricks bundle` argv for the target env and profile."""
+  return [
+      "databricks",
+      "bundle",
+      subcommand,
+      *args,
+      "-t",
+      databricks_env,
+      f"--profile={databricks_profile}",
+      *extra_flags,
+  ]
 
 
 def deploy_databricks_bundle(
@@ -159,18 +195,44 @@ def deploy_databricks_bundle(
       databricks_env,
       databricks_profile,
   )
-  command: list[str] = [
-      "databricks",
-      "bundle",
+  command: list[str] = _bundle_command(
       "deploy",
-      "-t",
-      databricks_env,
-      "--profile",
-      databricks_profile,
-  ]
-  # Note: these Databricks CLI calls could share a helper.
+      databricks_env=databricks_env,
+      databricks_profile=databricks_profile,
+  )
   subprocess.check_call(command, cwd=bundle_dir)
   logging.info("Databricks Bundle deployment successful.")
+
+
+def destroy_databricks_bundle(
+    *,
+    bundle_dir: str,
+    databricks_env: str,
+    databricks_profile: str,
+) -> None:
+  """Destroys the deployed Databricks Asset Bundle and its resources.
+
+  Args:
+    bundle_dir: Directory containing the bundle configuration.
+    databricks_env: Target Databricks environment name.
+    databricks_profile: Databricks CLI authentication profile to use.
+
+  Raises:
+    subprocess.CalledProcessError: If bundle destroy command fails.
+  """
+  logging.info(
+      "Destroying Databricks Bundle in environment: %s using profile: %s...",
+      databricks_env,
+      databricks_profile,
+  )
+  command: list[str] = _bundle_command(
+      "destroy",
+      databricks_env=databricks_env,
+      databricks_profile=databricks_profile,
+      extra_flags=("--auto-approve",),
+  )
+  subprocess.check_call(command, cwd=bundle_dir)
+  logging.info("Databricks Bundle destroyed.")
 
 
 def trigger_databricks_job(
@@ -184,33 +246,36 @@ def trigger_databricks_job(
 
   Args:
     bundle_dir: Directory containing the bundle configuration.
-    job_name: The name of the job to run.
+    job_name: Bundle resource key of the job, as returned by
+      `clean_job_definition`.
     databricks_env: Target Databricks environment name.
     databricks_profile: Databricks CLI authentication profile to use.
 
   Returns:
     The Databricks Run ID, or None if triggering or parsing fails.
+
+  Raises:
+    ValueError: If `job_name` is not a key that `clean_job_definition` returns.
   """
+  # The key directly follows `run` without a `--` separator, because
+  # `databricks bundle run` runs any words after `--` as a local command, so
+  # only keys that `clean_job_definition` returns are accepted.
+  if not _BUNDLE_KEY_REGEX.fullmatch(job_name):
+    raise ValueError(f"Invalid Databricks bundle job key: {job_name!r}")
   logging.info(
       "Triggering Databricks Job '%s' in '%s' using profile '%s'...",
       job_name,
       databricks_env,
       databricks_profile,
   )
-  command: list[str] = [
-      "databricks",
-      "bundle",
+  command: list[str] = _bundle_command(
       "run",
       job_name,
-      "-t",
-      databricks_env,
-      "--profile",
-      databricks_profile,
-      "-o",
-      "json",
-  ]
+      databricks_env=databricks_env,
+      databricks_profile=databricks_profile,
+      extra_flags=("-o", "json"),
+  )
   try:
-    # Note: these Databricks CLI calls could share a helper.
     output: str = subprocess.check_output(command, cwd=bundle_dir, text=True)
   except subprocess.CalledProcessError:
     logging.exception("Failed to trigger Databricks job.")
@@ -249,12 +314,14 @@ class DatabricksRunState(TypedDict, total=False):
 
   life_cycle_state: str
   result_state: str
+  state_message: str
 
 
 class DatabricksRunStatusResponse(TypedDict, total=False):
   """Represents Databricks run get JSON response."""
 
   state: DatabricksRunState
+  run_page_url: str
 
 
 class JobParameter(TypedDict, total=False):
@@ -302,18 +369,22 @@ def get_databricks_status(
 
   Returns:
     A DatabricksRunStatus representing current state.
+
+  Raises:
+    ValueError: If `run_id` is empty or starts with `-`.
   """
+  if not run_id or run_id.startswith("-"):
+    raise ValueError(f"Invalid Databricks run ID: {run_id!r}")
   cmd: list[str] = [
       "databricks",
       "jobs",
       "get-run",
-      run_id,
-      "--profile",
-      databricks_profile,
+      f"--profile={databricks_profile}",
       "--output",
       "json",
+      "--",
+      run_id,
   ]
-  # Note: these Databricks CLI calls could share a helper.
   result: subprocess.CompletedProcess[str] = subprocess.run(
       cmd,
       text=True,
@@ -354,6 +425,8 @@ def get_databricks_status(
   state_data: DatabricksRunState = status_response.get(
       "state", DatabricksRunState()
   )
+  state_message: object = state_data.get("state_message")
+  run_page_url: object = status_response.get("run_page_url")
   return DatabricksRunStatus(
       life_cycle_state=DatabricksLifeCycleState.from_str(
           state_data.get("life_cycle_state")
@@ -361,6 +434,8 @@ def get_databricks_status(
       result_state=DatabricksResultState.from_str(
           state_data.get("result_state")
       ),
+      state_message=state_message if isinstance(state_message, str) else None,
+      run_page_url=run_page_url if isinstance(run_page_url, str) else None,
   )
 
 
@@ -380,25 +455,129 @@ class CatalogParameter:
   value: str
 
 
+# Exact Databricks dynamic value reference to a top-level job parameter.
+_JOB_PARAM_REF_REGEX: re.Pattern[str] = re.compile(
+    r"\{\{\s*job\.parameters\.([^{}\s]+)\s*\}\}"
+)
+
+
+def _is_suffixed_job_param_ref(
+    value: str, suffixed_job_params: Collection[str]
+) -> bool:
+  """Returns True when `value` references an already-suffixed job parameter."""
+  if not suffixed_job_params:
+    return False
+  match: re.Match[str] | None = _JOB_PARAM_REF_REGEX.fullmatch(value)
+  return bool(match and match.group(1) in suffixed_job_params)
+
+
 def _apply_catalog_suffix_to_parameter_map(
-    params: MutableMapping[str, Any], suffix: str, location: str
+    params: MutableMapping[str, Any],
+    suffix: str,
+    location: str,
+    suffixed_job_params: Collection[str] = (),
 ) -> list[CatalogParameter]:
-  """Appends suffix to parameter values whose keys contain 'catalog'."""
+  """Appends suffix to non-blank values whose keys contain 'catalog'."""
   rewritten: list[CatalogParameter] = []
   for key, val in params.items():
-    if isinstance(val, str) and "catalog" in key.lower():
+    if (
+        isinstance(val, str)
+        and val.strip()
+        and "catalog" in key.lower()
+        and not _is_suffixed_job_param_ref(val, suffixed_job_params)
+    ):
       params[key] = val + suffix
       rewritten.append(CatalogParameter(location, key, params[key]))
   return rewritten
 
 
-def _apply_catalog_suffix_to_task(
-    task: TaskDefinition | MutableMapping[str, Any],
+# A command-line style parameter: `-<name>` or `--<name>`, optionally followed
+# by `=<value>`, or `<name>=<value>`. Names are plain identifiers, so Spark
+# settings, URIs and URLs that contain `catalog=` never match.
+_LIST_PARAMETER_REGEX: re.Pattern[str] = re.compile(
+    r"(?P<flag>--?)?(?P<name>[A-Za-z0-9_][A-Za-z0-9_-]*)(?:=(?P<value>.*))?",
+    re.DOTALL,
+)
+
+
+def _apply_catalog_suffix_to_parameter_list(
+    params: MutableSequence[Any],
     suffix: str,
     location: str,
+    suffixed_job_params: Collection[str] = (),
 ) -> list[CatalogParameter]:
-  """Appends validation suffix to parameter mappings within a task."""
-  containers: list[tuple[str, TaskDefinition | MutableMapping[str, Any]]] = [
+  """Appends suffix to catalog values in a command-line style parameter list."""
+  rewritten: list[CatalogParameter] = []
+  index: int = 0
+  while index < len(params):
+    entry_index: int = index
+    entry: Any = params[index]
+    index += 1
+    match: re.Match[str] | None = (
+        _LIST_PARAMETER_REGEX.fullmatch(entry)
+        if isinstance(entry, str)
+        else None
+    )
+    if not match or "catalog" not in match.group("name").lower():
+      continue
+    value: str | None = match.group("value")
+    if value is not None:
+      # The value ends the entry, so suffixing the entry suffixes the value.
+      if value.strip() and not _is_suffixed_job_param_ref(
+          value, suffixed_job_params
+      ):
+        params[entry_index] = entry + suffix
+        rewritten.append(
+            CatalogParameter(location, match.group("name"), value + suffix)
+        )
+      continue
+    if (
+        not match.group("flag")
+        or index >= len(params)
+        or not isinstance(params[index], str)
+    ):
+      continue
+    next_entry: str = params[index]
+    # A value starting with `-` is the next flag, not a catalog.
+    if not next_entry.strip() or next_entry.startswith("-"):
+      continue
+    if not _is_suffixed_job_param_ref(next_entry, suffixed_job_params):
+      params[index] = next_entry + suffix
+      rewritten.append(
+          CatalogParameter(location, match.group("name"), params[index])
+      )
+    index += 1
+  return rewritten
+
+
+# Task fields holding `{name: value}` parameter maps and command-line style
+# parameter lists; `parameters` is a map in some task types and a list in
+# others.
+_PARAMETER_MAP_FIELDS: frozenset[str] = frozenset({
+    "base_parameters",
+    "job_parameters",
+    "named_parameters",
+    "notebook_params",
+    "parameters",
+    "python_named_params",
+    "sql_params",
+})
+_PARAMETER_LIST_FIELDS: frozenset[str] = frozenset({
+    "jar_params",
+    "parameters",
+    "python_params",
+    "spark_submit_params",
+})
+
+
+def _apply_catalog_suffix_to_task(
+    task: MutableMapping[str, Any],
+    suffix: str,
+    location: str,
+    suffixed_job_params: Collection[str] = (),
+) -> list[CatalogParameter]:
+  """Appends validation suffix to catalog parameters within a task."""
+  containers: list[tuple[str, MutableMapping[str, Any]]] = [
       (location, task)
   ] + [
       (f"{location}.{key}", val)
@@ -407,14 +586,33 @@ def _apply_catalog_suffix_to_task(
   ]
   rewritten: list[CatalogParameter] = []
   for container_location, container in containers:
-    for param_key in ("base_parameters", "parameters"):
-      params = container.get(param_key)
-      if isinstance(params, MutableMapping):
+    for field, params in container.items():
+      field_location: str = f"{container_location}.{field}"
+      if field in _PARAMETER_MAP_FIELDS and isinstance(params, MutableMapping):
         rewritten.extend(
             _apply_catalog_suffix_to_parameter_map(
-                params, suffix, f"{container_location}.{param_key}"
+                params, suffix, field_location, suffixed_job_params
             )
         )
+      elif field in _PARAMETER_LIST_FIELDS and isinstance(
+          params, MutableSequence
+      ):
+        rewritten.extend(
+            _apply_catalog_suffix_to_parameter_list(
+                params, suffix, field_location, suffixed_job_params
+            )
+        )
+
+  dbt_task: object = task.get("dbt_task")
+  if (
+      isinstance(dbt_task, MutableMapping)
+      and (catalog := _non_blank_str(dbt_task, "catalog"))
+      and not _is_suffixed_job_param_ref(catalog, suffixed_job_params)
+  ):
+    dbt_task["catalog"] = catalog + suffix
+    rewritten.append(
+        CatalogParameter(f"{location}.dbt_task", "catalog", dbt_task["catalog"])
+    )
   return rewritten
 
 
@@ -426,11 +624,39 @@ def _apply_catalog_suffix_to_job_parameters(
   for param in parameters:
     name: str = str(param.get("name", ""))
     default: str | None = param.get("default")
-    if isinstance(default, str) and "catalog" in name.lower():
+    if (
+        isinstance(default, str)
+        and default.strip()
+        and "catalog" in name.lower()
+    ):
       suffixed: str = default + suffix
       param["default"] = suffixed
       rewritten.append(CatalogParameter("parameters", name, suffixed))
   return rewritten
+
+
+def _iter_tasks(
+    job_definition: Mapping[str, Any],
+) -> Iterator[tuple[str, MutableMapping[str, Any]]]:
+  """Yields (location, task) for each task and its nested for_each tasks."""
+  tasks: object = job_definition.get("tasks")
+  if not isinstance(tasks, list):
+    return
+  for index, task in enumerate(tasks):
+    if not isinstance(task, MutableMapping):
+      continue
+    task_key: str = str(task.get("task_key") or index)
+    location: str = f"tasks[{task_key}]"
+    nested_task: object = task
+    while isinstance(nested_task, MutableMapping):
+      yield location, nested_task
+      for_each_task: object = nested_task.get("for_each_task")
+      nested_task = (
+          for_each_task.get("task")
+          if isinstance(for_each_task, Mapping)
+          else None
+      )
+      location += ".for_each_task.task"
 
 
 def apply_catalog_suffix(
@@ -438,9 +664,14 @@ def apply_catalog_suffix(
 ) -> list[CatalogParameter]:
   """Appends validation suffix in-place to any parameter related to catalogs.
 
-  Only parameters whose name contains `catalog` are rewritten. Catalog names
-  hard-coded in notebook code, and parameters such as schemas or paths, are
-  not rewritten.
+  Rewrites the parameters whose name contains `catalog`: job parameters,
+  parameter maps and `--<name> <value>`, `--<name>=<value>` or `<name>=<value>`
+  entries (also with a single `-`) of parameter lists in every task (including
+  tasks nested in `for_each_task`), and `dbt_task.catalog`. Exact
+  `{{job.parameters.<name>}}` references to job parameters already suffixed
+  above are left unchanged so they are not suffixed twice. Blank values,
+  catalog names hard-coded in notebook code, and parameters such as schemas or
+  paths are not rewritten.
 
   Args:
     job_definition: The Databricks job definition mapping to modify in-place.
@@ -459,14 +690,13 @@ def apply_catalog_suffix(
         _apply_catalog_suffix_to_job_parameters(parameters, suffix)
     )
 
-  tasks: list[TaskDefinition] | None = job_definition.get("tasks")
-  if isinstance(tasks, list):
-    for index, task in enumerate(tasks):
-      if isinstance(task, MutableMapping):
-        task_key: str = str(task.get("task_key") or index)
-        rewritten.extend(
-            _apply_catalog_suffix_to_task(task, suffix, f"tasks[{task_key}]")
+  suffixed_job_params: frozenset[str] = frozenset(p.name for p in rewritten)
+  for location, task in _iter_tasks(job_definition):
+    rewritten.extend(
+        _apply_catalog_suffix_to_task(
+            task, suffix, location, suffixed_job_params
         )
+    )
   return rewritten
 
 
@@ -478,16 +708,51 @@ def _remove_keys(
     mapping.pop(key, None)
 
 
-# Non-portable workspace-specific metadata keys to strip. A denylist is used
+# Keys stripped from the job before deployment: workspace-specific metadata,
+# and settings that would make the deployed copy start runs on its own
+# (`schedule`, `trigger`, `triggers`, `continuous`), alert the job's recipients
+# (notifications) or run as another identity (`run_as`). A denylist is used
 # instead of an allowlist so bundle deployment preserves all other job settings
-# (e.g. clusters, schedules, tags, notifications) without dropping them.
+# (e.g. clusters, tags).
 _UNSUPPORTED_JOB_KEYS: frozenset[str] = frozenset({
     "job_id",
     "creator_user_name",
     "created_time",
     "run_as_user_name",
     "run_as_owner",
+    "schedule",
+    "trigger",
+    "triggers",
+    "continuous",
+    "email_notifications",
+    "webhook_notifications",
+    "notification_settings",
+    "run_as",
 })
+
+# Notification settings stripped from every task, including nested tasks.
+_UNSUPPORTED_TASK_KEYS: frozenset[str] = frozenset({
+    "email_notifications",
+    "webhook_notifications",
+    "notification_settings",
+})
+
+
+def _disable_task_subscriptions(task: MutableMapping[str, Any]) -> None:
+  """Removes and pauses nested subscriptions on SQL and dashboard tasks."""
+  sql_task: object = task.get("sql_task")
+  if isinstance(sql_task, MutableMapping):
+    for section_key in ("alert", "dashboard"):
+      section: object = sql_task.get(section_key)
+      if isinstance(section, MutableMapping):
+        # Removing `subscriptions` alone falls back to the alert's or
+        # dashboard's built-in subscribers unless `pause_subscriptions` is set.
+        section.pop("subscriptions", None)
+        section["pause_subscriptions"] = True
+
+  dashboard_task: object = task.get("dashboard_task")
+  if isinstance(dashboard_task, MutableMapping):
+    dashboard_task.pop("subscription", None)
 
 
 def clean_job_definition(
@@ -495,23 +760,36 @@ def clean_job_definition(
 ) -> tuple[str, dict[str, Any]]:
   """Unwraps settings, removes non-portable keys, and normalizes job name.
 
+  Also strips notification settings, disables nested `sql_task` alert/dashboard
+  subscriptions (`pause_subscriptions=True`) and `dashboard_task.subscription`.
+  The job name keeps only ASCII letters, digits and underscores and does not
+  start with a digit, since it is also the bundle resource key.
+
   Args:
-    raw_job_definition: The raw Databricks job JSON mapping.
+    raw_job_definition: The raw Databricks job JSON mapping; left unchanged.
 
   Returns:
     A tuple of (sanitized_job_name, cleaned_job_definition).
   """
   settings: JobSettings | None = raw_job_definition.get("settings")
-  job_definition: dict[str, Any] = (
+  job_definition: dict[str, Any] = copy.deepcopy(
       dict(settings)
       if isinstance(settings, Mapping)
       else dict(raw_job_definition)
   )
 
   _remove_keys(job_definition, _UNSUPPORTED_JOB_KEYS)
+  for _, task in _iter_tasks(job_definition):
+    _remove_keys(task, _UNSUPPORTED_TASK_KEYS)
+    _disable_task_subscriptions(task)
 
-  raw_name: str | None = job_definition.get("name")
-  job_name: str = str(raw_name or "migrated_job").replace(" ", "_")
+  job_name: str = _BUNDLE_KEY_UNSAFE_CHAR_REGEX.sub(
+      "_", str(job_definition.get("name") or "")
+  )
+  if not job_name.strip("_"):
+    job_name = "migrated_job"
+  elif job_name[0].isdigit():
+    job_name = f"job_{job_name}"
   job_definition["name"] = job_name
 
   return job_name, job_definition
@@ -553,11 +831,18 @@ def build_bundle_config(
           }]
       },
       "resources": {"jobs": {job_name: job_definition}},
+      # Development mode pauses schedules and triggers. Both targets set it,
+      # since "default" replaces the first entry when databricks_environment
+      # is "default".
       "targets": {
           databricks_environment: {
-              "workspace": {"root_path": _BUNDLE_WORKSPACE_ROOT}
+              "mode": "development",
+              "workspace": {"root_path": _BUNDLE_WORKSPACE_ROOT},
           },
-          "default": {"workspace": {"root_path": _BUNDLE_WORKSPACE_ROOT}},
+          "default": {
+              "mode": "development",
+              "workspace": {"root_path": _BUNDLE_WORKSPACE_ROOT},
+          },
       },
   }
 

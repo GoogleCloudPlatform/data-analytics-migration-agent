@@ -61,7 +61,7 @@ from . import skeleton_api
 from . import store
 from . import workspace_api
 
-EXTRACTOR_VERSION = "10"
+EXTRACTOR_VERSION = "11"
 # Flags of a key that S0 could not resolve from complete sources.
 CLUSTER_NOT_FOUND = "cluster_not_found"
 WAREHOUSE_NOT_FOUND = "warehouse_not_found"

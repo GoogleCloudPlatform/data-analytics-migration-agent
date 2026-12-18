@@ -20,3 +20,9 @@ This repository monitors third-party Python package dependencies using:
 
 Confirmed dependency updates and security fixes are landed through Google's
 internal source of truth and synchronized back to this repository.
+
+For pinning versions, verifying SHA-256 checksums, and configuring internal
+mirrors across external runtime downloads (`uv`/PyPI, `skills.sh`,
+`bqms-validation-standalone.zip`, Delta Lake Maven JARs, and
+`RouterFileSystem`), see
+[Pinning and mirroring external downloads](README.md#pinning-and-mirroring-external-downloads).

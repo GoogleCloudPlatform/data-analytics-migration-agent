@@ -332,33 +332,6 @@ def verify_databricks_target(
   )
 
 
-def _select_gcp_environment(
-    gcp_config: environments_config.GcpEnvironmentsConfig,
-    gcp_env_flag: str | None,
-) -> tuple[str, environments_config.GcpEnvironmentDetail]:
-  """Returns `--gcp_env`, else the single writable GCP environment."""
-  if gcp_env_flag:
-    detail = gcp_config.root.get(gcp_env_flag)
-    if detail is None:
-      raise EnvironmentGuardError(
-          f"GCP environment {gcp_env_flag!r} is not in gcp/environments.yaml."
-      )
-    return gcp_env_flag, detail
-  writable = [
-      (name, detail)
-      for name, detail in gcp_config.root.items()
-      if detail.is_writable
-  ]
-  if len(writable) != 1:
-    raise EnvironmentGuardError(
-        "Expected exactly one development GCP environment in"
-        f" gcp/environments.yaml, found {len(writable)}"
-        f" ({', '.join(name for name, _ in writable) or 'none'}); pass"
-        " --gcp_env to choose one."
-    )
-  return writable[0]
-
-
 def verify_composer_target(
     *,
     project_root: pathlib.Path,
@@ -397,46 +370,19 @@ def verify_composer_target(
   ) as e:
     raise EnvironmentGuardError(f"Cannot read {gcp_file}: {e}") from e
   assert isinstance(gcp_config, environments_config.GcpEnvironmentsConfig)
-  name, detail = _select_gcp_environment(gcp_config, gcp_env_flag)
-  if not detail.is_writable:
-    raise EnvironmentGuardError(
-        f"GCP environment {name!r} is not a development environment"
-        f" (development={detail.development}, reference={detail.reference})."
-        f" {WRITABLE_ENVIRONMENT_RULE}"
+  try:
+    name, project = environments_config.resolve_development_gcp_project(
+        gcp_config,
+        gcp_env_flag or None,
+        flag_name="--gcp_env",
+        not_writable_suffix=WRITABLE_ENVIRONMENT_RULE,
     )
-  project = detail.resolved_project
-  if not project:
-    raise EnvironmentGuardError(
-        f"GCP environment {name!r} sets neither project nor bqms.project in"
-        " gcp/environments.yaml."
-    )
+  except ValueError as e:
+    raise EnvironmentGuardError(str(e)) from e
   if composer_project != project:
     raise EnvironmentGuardError(
         f"--composer_project={composer_project!r} differs from the project"
         f" {project!r} of development GCP environment {name!r}."
-    )
-  missing_project = sorted(
-      other_name
-      for other_name, other in gcp_config.root.items()
-      if not other.is_writable and other.resolved_project is None
-  )
-  if missing_project:
-    raise EnvironmentGuardError(
-        "Non-development GCP environment(s)"
-        f" {', '.join(missing_project)} in gcp/environments.yaml do not set"
-        " project, so the runner cannot verify that the development GCP"
-        " project is not shared with them."
-    )
-  shared_with = sorted(
-      other_name
-      for other_name, other in gcp_config.root.items()
-      if not other.is_writable and other.resolved_project == project
-  )
-  if shared_with:
-    raise EnvironmentGuardError(
-        f"GCP project {project!r} is also used by non-development"
-        f" environment(s) {', '.join(shared_with)}, so it cannot be proven to"
-        " be development-only."
     )
   return VerifiedComposerTarget(gcp_environment=name, project=project)
 

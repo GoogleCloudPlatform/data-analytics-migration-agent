@@ -118,13 +118,12 @@ See `references/environments.md`.
 3.  **No Placeholder Clutter**: Do not create placeholder files in project
     directories other than `.gitkeep` when required by Git, and remove
     `.gitkeep` as soon as real files are written.
-4.  **Change Only the Development Environment**: This covers DDL (`CREATE`,
-    `ALTER`, `DROP`, `TRUNCATE`, `bq mk`, `bq rm`) and DML. Run this only in the
-    development environment (`development: true` and not `reference: true`);
-    every other environment is read-only for the agent and changes only through
-    the customer's CI/CD. For those environments, hand over files, such as the
-    DDL files under `gcp/ddl/`, instead of applying them. See
-    `references/environments.md` for the full rule.
+4.  **Keep Production Off the Agent Workstation**: Live access—DDL/DML
+    (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `bq mk`, `bq rm`), live discovery,
+    and test runs—happens only in `development: true` (not `reference: true`).
+    QA, staging, and production get no agent credentials: use a reviewed
+    admin-run offline dump and hand over files (`gcp/ddl/`) for CI/CD
+    (`references/environments.md` §2).
 5.  **Never Print or Read Credential Files or Environment Secrets**:
 
     -   **Never read or filter**: Do not read, print, or partially filter
@@ -219,7 +218,7 @@ Copy this checklist to track progress across the requested phase(s):
 
 ```markdown
 - [ ] Phase 0: Configure & validate `source/environments.yaml` and `gcp/environments.yaml` (`references/environments.md`)
-- [ ] Phase 1: Discover source account (`dbx-dump init`), confirm scope with user, dump assets, and build `mappings/` (`references/databricks_discovery.md`)
+- [ ] Phase 1: Ingest admin-run dump (`reference: true`) or run `dbx-dump` (dev only), refresh local lineage, and build `mappings/` (`references/databricks_discovery.md`)
 - [ ] Phase 2: Trace backward lineage, draft `migration/docs/<scope>/<slug>.plan.md` (including `## Warnings`), highlight `### ⚠️ Warnings` in conversation, and STOP for Staged User Approval (`references/migration_process.md`)
 - [ ] Phase 3: Execute approved plan source-to-target, update `migration/relations-status.json`, and log to `gcp-am-action-ledger`
 - [ ] Phase 4: Seed test data, run `gcp-bqms-validation`, and generate `migration/docs/<scope>/<slug>.report.md` (`references/validation.md`)
@@ -265,30 +264,23 @@ For Databricks systems (`when systems[] includes databricks`), read
 `references/databricks_discovery.md` and
 `references/databricks_account_schema.md`:
 
-1.  **Verify CLI Access**: Follow Step 2 of `references/databricks_discovery.md`
-    to verify `~/.databrickscfg` profiles with `dbx-dump init
-    source/[Environment-Name]/databricks --account=[Account-ID] --check
-    --non_interactive --log_dir=/tmp/dbx-dumper-logs` (or after Step 3 if only
-    workspace-host profiles exist).
-2.  **Discover Account & Confirm Scope (Staged Approval Gate)**: Follow Step 3
-    of `references/databricks_discovery.md` to generate or craft
-    `source/[Environment-Name]/databricks/[Account-ID]/databricks-account.json`,
-    validate it with `gcp-dama-validate-metadata`, present the discovered
-    regions, workspaces, metastores, and catalogs to the user, and **wait for
-    user confirmation** before dumping assets.
-3.  **Dump Code, Metadata, and Jobs, and Build the Lineage Graph**: Execute
-    `dbx-dump dump` with `--code` (scoping with `--base_path` where
-    appropriate), `--metadata`, and `--jobs` to populate
-    `workspace-objects.json`, `tables-raw.jsonl`, `jobs/[job-id].json`, and
-    `system_table_lineage.jsonl`, then build the local lineage graph and
-    `jobs_lineage.json` with `gcp-dama-code-lineage run --account-file` (Step 8
-    of `references/databricks_discovery.md`).
-4.  **Compile Databricks Table Mappings**: Scaffold or update
+1.  **Select Discovery Track**: For every environment except the development one
+    (`development: true`, not `reference: true`), use **Track A**—never run
+    `dbx-dump` or `gcp-dama-fetch-table-tags` against it; emit admin commands,
+    **STOP until the user confirms the reviewed dump is on disk**, then validate
+    `databricks-account.json` and check leftovers. Otherwise use **Track B**:
+    build `databricks-account.json` via the workspace-only path, validate it and
+    `dbx-dump init ... --check`, **confirm scope**, and run `dbx-dump dump`.
+2.  **Build or Refresh Lineage (Offline)**: When the dump has `code/`, run
+    `gcp-dama-code-lineage run --account-file` (Step 8) after the initial dump
+    and every refresh; use `--resume` only to finish an interrupted run on an
+    unchanged dump.
+3.  **Compile Databricks Table Mappings**: Scaffold or update
     `migration/table-mappings/databricks/tables.config.yaml`, compile
-    `mappings/databricks/[Namespace]/` via `gcp-am-map-tables`
-    (`gcp-dama-tablemap build --technology databricks`), and log the action to
-    `gcp-am-action-ledger`.
-5.  **Compile Snowflake Table Mappings (When `systems[]` Includes
+    `mappings/databricks/[Namespace]/` from the `reference: true` dump (Step 6)
+    via `gcp-am-map-tables` (`gcp-dama-tablemap build --technology databricks`),
+    and log to `gcp-am-action-ledger` (re-run after metadata refreshes).
+4.  **Compile Snowflake Table Mappings (When `systems[]` Includes
     `snowflake`)**:
     1.  Verify that `source/environments.yaml` lists the Snowflake system
         (`technology: snowflake`, `accountId: "<org>-<account>"`) and, when
@@ -416,11 +408,13 @@ attestation. Run a bounded `validate -> fix -> retry` loop (up to 3 iterations):
     migration CLIs (or run `gcp-da-migration-doctor` to diagnose missing
     prerequisites).
 
-2.  **Discovery & Mapping Verification**: Confirm
-    `dbx-dump init ... --check --non_interactive --log_dir=/tmp/dbx-dumper-logs`
-    exits with code `0` and `gcp-dama-tablemap build` populates
-    `mappings/databricks/` (and `mappings/snowflake/` when Snowflake systems are
-    configured).
+2.  **Discovery & Mapping Verification**: On Track A, confirm
+    `databricks-account.json` passes `gcp-dama-validate-metadata` and expected
+    dump files exist without running `dbx-dump`; on Track B, confirm
+    `dbx-dump init ... --check` exits `0`. Confirm
+    `gcp-dama-code-lineage run --account-file` refreshes `lineage/` when `code/`
+    was dumped, and `gcp-dama-tablemap build` populates `mappings/databricks/`
+    from the reference dump (and `mappings/snowflake/` when configured).
 
 3.  **Data Equivalence & Ledger Attestation**: Never mark a relation `MIGRATED`
     in `migration/relations-status.json` or report a pipeline migration complete
@@ -451,9 +445,13 @@ attestation. Run a bounded `validate -> fix -> retry` loop (up to 3 iterations):
     migration project directory with log files.
 -   **Workspace profiles carrying `account_id` vs. Account Console profiles**:
     Workspace profiles from
-    `databricks auth login --host https://<workspace-host>` cannot call the
-    Account Console API (`https://accounts.*`); follow the workspace-only path
-    in `references/databricks_discovery.md`.
+    `databricks auth login --host https://<workspace-host>` cannot call
+    `https://accounts.*`; use Track B's workspace-only path in
+    `references/databricks_discovery.md`.
+-   **Stale lineage after refreshed dumps**: Preserve mtimes and exclude
+    `lineage/` when syncing updates (Step 1A.3), then re-run
+    `gcp-dama-code-lineage run --account-file` without `--resume` (which skips
+    S0 yet stamps `.dump_digest`) and `gcp-dama-tablemap build`.
 -   **Crawling `/` with `dbx-dump dump --code`**: Dumping workspace code from
     `/` without `--base_path` exports personal `/Users` scratchpads and
     `/Trash`. Scope code dumps with `--base_path=<Workspace-Path>`,
@@ -481,8 +479,8 @@ attestation. Run a bounded `validate -> fix -> retry` loop (up to 3 iterations):
     it.
 -   **Never execute test runs in production**: Running smoke tests or seeding
     synthetic data in production risks corrupting live tables. Run validation
-    workflows only in development/test environments and emit deployable
-    configuration files for production.
+    workflows only in the development environment (Ground Rule 4) and emit
+    deployable configuration files for every other environment.
 -   **Unquoted numeric `accountId` or committed `.env.local`**: YAML parses an
     unquoted numeric Databricks account ID as an integer, which the validator
     rejects; always quote `accountId`. Never commit `.env.local`, which holds

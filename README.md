@@ -1,9 +1,12 @@
-# Data Cloud Agentic Migrations
+# Google Cloud Data Analytics Migration Agent
 
-Data Cloud Agentic Migrations is an open-source collection of Agent Skills and
-companion Python packages that accelerate Databricks-to-Google Cloud migrations
-across BigQuery, BigQuery Migration Service, Managed Service for Apache Spark
-(Dataproc), Cloud Composer, and Lakehouse Catalog.
+> **Note:** This plugin, its skills, and companion packages are in **Preview**.
+
+The Google Cloud Data Analytics Migration Agent plugin is an open-source
+collection of Agent Skills and companion Python packages that accelerate
+Databricks-to-Google Cloud migrations across BigQuery, BigQuery Migration
+Service, Managed Service for Apache Spark (Dataproc), Cloud Composer, and
+Lakehouse Catalog.
 
 Describe a migration step in plain language inside your coding agent to discover
 source catalog metadata and lineage, map schemas and storage paths, translate
@@ -37,7 +40,9 @@ migrated tables against BigQuery.
 ## Installation
 
 Install the full multi-harness plugin (all 21 skills and plugin hooks) into your
-coding agent, or install individual skills via `npx skills add`.
+coding agent, or install individual skills via `npx skills add`. For pinned
+release tags, commit SHAs, or internal mirrors across any harness below, see
+[Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -73,6 +78,9 @@ Or install the skills directly into your workspace using `skills.sh`:
 npx skills add GoogleCloudPlatform/data-analytics-migration-agent
 ```
 
+For pinned release tags, commit SHAs, or internal mirrors, see
+[Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
+
 </details>
 
 <details>
@@ -94,6 +102,9 @@ Install all skills or select individual skills from the repository:
 npx skills add GoogleCloudPlatform/data-analytics-migration-agent
 ```
 
+For pinned release tags, commit SHAs, or internal mirrors, see
+[Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
+
 </details>
 
 ### Companion Python CLI Packages
@@ -105,6 +116,10 @@ uv tool install "gcp-dama-tools[cli,lineage]"
 uv tool install dbx-dumper
 uv tool install "gcp-spark-utils[cli]"
 ```
+
+For exact version pins, lockfiles (`packages/*/uv.lock`), and internal PyPI
+mirrors (`UV_INDEX_URL` / `UV_FIND_LINKS`), see
+[Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
 
 ## Skills
 
@@ -175,18 +190,20 @@ assumptions:
     in the skills are instructions to your coding agent, not enforced security
     controls. The agent can skip them, or follow instructions hidden in the code
     and metadata that it reads. Keep your agent's command approval enabled, and
-    give the agent workstation credentials only for dedicated development and
-    pre-production Databricks, Snowflake, and Google Cloud environments. Promote
-    generated artifacts to production through human-reviewed pull requests and
-    your own CI/CD pipelines.
--   **Production discovery runs separately from the agent.** The Databricks
-    discovery workflow currently runs `dbx-dump` from the agent session against
-    the environment that you select, which is often your production account
-    accessed with Databricks admin credentials. To keep production credentials
-    away from the agent, have a Databricks administrator run `dbx-dump` against
-    production outside the agent session, review the output, and then copy it
-    into the migration project. A dedicated administrator-run discovery workflow
-    is planned.
+    give the agent workstation credentials only for dedicated development or
+    sandbox Databricks, Snowflake, and Google Cloud environments, never for QA,
+    staging, or production. Promote generated artifacts to production through
+    human-reviewed pull requests and your own CI/CD pipelines.
+-   **Production discovery runs separately from the agent.** For production
+    (`reference: true`) and other non-development Databricks accounts, the
+    discovery workflow does not run `dbx-dump` or `gcp-dama-fetch-table-tags`
+    from the agent session. Instead, a Databricks administrator runs `dbx-dump`
+    on a separate host, reviews the output for hardcoded secrets or sensitive
+    data, and copies it into the migration project. The agent then validates
+    `databricks-account.json`, runs `gcp-dama-code-lineage run --account-file`
+    offline (skipping unchanged files on incremental dump refreshes), and
+    compiles table mappings. Direct agent-run `dbx-dump` is scoped to dedicated
+    development environments (`development: true` and not `reference: true`).
 -   **Validation uses non-production test data.** Validate against synthetic
     data from the `gcp-am-prepare-test-data` skill or against isolated
     non-production copies, not against production or regulated data. In the
@@ -195,6 +212,51 @@ assumptions:
     tables in BigQuery, which can contain sampled rows, expire automatically.
     This setting doesn't delete files staged in Cloud Storage or local
     validation output directories, so remove those separately.
+
+### Pinning and mirroring external downloads
+
+For production, regulated, or egress-restricted environments, pin versions,
+verify integrity digests, and mirror external artifacts instead of pulling
+floating versions from public registries at runtime:
+
+-   **Companion Python CLIs (`uv tool install` / `uvx`)**: Pinning only a
+    top-level version (for example,
+    `uv tool install "gcp-dama-tools[cli,lineage]==<version>"`) still leaves
+    transitive dependencies unpinned. For exact transitive versions and SHA-256
+    hashes, install from the checked-in lockfiles (`packages/*/uv.lock`) with
+    `uv sync --frozen --all-extras` in each package directory (or
+    `--extra cli --extra lineage` / `--extra cli` for only the CLI extras), then
+    add each `packages/<package>/.venv/bin` directory to `PATH` or run the CLIs
+    with `uv run --frozen`. `uv sync --frozen` downloads the exact files
+    recorded in the lockfiles from PyPI, so for an enterprise PyPI mirror
+    (`UV_INDEX_URL`) or an offline vetted wheelhouse (`UV_FIND_LINKS` with
+    `--no-index`), export the hashed third-party dependencies with `uv export
+    --frozen --all-extras --no-emit-project --no-emit-local --format
+    requirements.txt`, install them with
+    `uv pip install --require-hashes -r <requirements.txt>` (or
+    `pip install --require-hashes -r <requirements.txt>`), and install locally
+    built, checksum-verified first-party wheels separately with `--no-deps`.
+-   **Plugin and skill installation (Claude Code, Antigravity, Cursor, Codex,
+    `skills.sh`)**: Avoid floating branch or `npx skills add` installs in
+    locked-down environments. Instead, clone this repository (or an internal
+    mirror) at a specific release tag or full 40-character commit SHA
+    (`git checkout <commit-sha>`) and install the plugin from that local
+    checkout (or an internal marketplace mirror), or copy `skills/` directly
+    into your agent harness's local skills directory without invoking `npx`.
+-   **BQMS Validation CLI (`bqms-validation-standalone.zip`)**: Install a pinned
+    version, verify its SHA-256 digest before unzipping against a value recorded
+    during your own release vetting, and optionally mirror the verified archive
+    internally; see `skills/gcp-bqms-validation/SKILL.md`.
+-   **Delta Lake Spark packages (`io.delta:delta-spark_*`)**:
+    `spark.jars.packages` downloads JARs from Maven Central at job startup
+    without checksum verification. Pre-stage verified JARs in Cloud Storage, use
+    a custom Dataproc container image, or configure an internal Maven mirror
+    instead; see `skills/gcp-da-hosted-spark/SKILL.md`.
+-   **RouterFileSystem JAR (`io.lakefs.routerfs.RouterFileSystem`)**: Generated
+    Spark configurations need this third-party JAR for scheme-qualified source
+    URIs (mount-path mappings use Hadoop's built-in `ViewFileSystem`). Build it
+    from a pinned commit SHA, verify its SHA-256 checksum, and stage it in Cloud
+    Storage; see `skills/gcp-am-generate-spark-fs-mappings/SKILL.md`.
 
 ## Support
 

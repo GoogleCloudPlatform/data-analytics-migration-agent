@@ -98,15 +98,15 @@ Diagnostic script for Agentic Migrations prerequisites and environment readiness
 OPTIONS:
   --java_path <path>
       Custom JDK executable path designated specifically for running the BQMS Validation tool.
-      Overrides environment variables VALIDATION_JAVA_PATH, JAVA_HOME, and system default java in $PATH.
+      Overrides environment variable JAVA_HOME and system default java in $PATH.
       Note: BQMS Validation requires JDK version 11 through 21 (JDK 17 or 21 recommended).
 
   --validation_cli_path <path>
       Custom path to the BQMS Validation binary 'run'.
-      Overrides environment variable AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH and default ~/bin/bqms-validation/run.
+      Overrides default ~/bin/bqms-validation/run.
 
   --dbx_dump_path <path>
-      Optional custom local binary override for 'dbx-dump' (also configurable via AGENTIC_MIGRATIONS_DBX_DUMP_PATH).
+      Optional custom local binary override for 'dbx-dump'.
       By default, doctor.sh verifies that 'dbx-dump' is installed and executable on PATH.
 
   --workspace_dir <dir>
@@ -116,9 +116,8 @@ OPTIONS:
       Specific Databricks CLI profile to verify for authentication.
 
   --tablemap_path <path>
-      Optional local 'gcp-dama-tablemap' binary for the Snowflake workspace checks
-      (also configurable via AGENTIC_MIGRATIONS_TABLEMAP_PATH). By default,
-      doctor.sh runs 'gcp-dama-tablemap' from PATH, else via 'uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2'.
+      Optional local 'gcp-dama-tablemap' binary for the Snowflake workspace checks.
+      By default, doctor.sh runs 'gcp-dama-tablemap' from PATH, else via 'uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2'.
 
   --json
       Output structured JSON on stdout (enabled by default; stdout is reserved for JSON).
@@ -173,14 +172,9 @@ check_validation_jdk() {
   if [[ -n "$JAVA_PATH_ARG" ]]; then
     java_bin="$JAVA_PATH_ARG"
     source="--java_path flag"
-  elif [[ -n "${VALIDATION_JAVA_PATH:-}" ]]; then
-    java_bin="$VALIDATION_JAVA_PATH"
-    source="VALIDATION_JAVA_PATH env var"
   elif [[ -n "${JAVA_HOME:-}" ]]; then
-    if [[ -x "${JAVA_HOME}/bin/java" ]]; then
+    if [[ -f "${JAVA_HOME}/bin/java" && -x "${JAVA_HOME}/bin/java" ]]; then
       java_bin="${JAVA_HOME}/bin/java"
-    elif [[ -x "${JAVA_HOME}" && ! -d "${JAVA_HOME}" ]]; then
-      java_bin="${JAVA_HOME}"
     fi
     source="JAVA_HOME env var"
   fi
@@ -193,7 +187,7 @@ check_validation_jdk() {
   fi
 
   if [[ -z "$java_bin" || ! -x "$java_bin" ]]; then
-    local rem="Specify a compatible JDK (version 11-21) via --java_path <path> or set export VALIDATION_JAVA_PATH=/path/to/java"
+    local rem="Specify a compatible JDK (version 11-21) via --java_path <path>."
     add_check_result "validation_jdk_compatibility" "FAIL" \
       "No executable Java binary found for BQMS Validation." "$rem"
     return
@@ -220,11 +214,11 @@ check_validation_jdk() {
     add_check_result "validation_jdk_compatibility" "PASS" \
       "Validation JDK version $ver_str (Major $major_ver) at $java_bin (sourced from $source) is compatible." ""
   elif [[ "$major_ver" -ge 23 ]]; then
-    local rem="JDK version $major_ver is incompatible with BQMS Validation due to Hadoop security manager changes. Please install JDK 17 or 21 and export VALIDATION_JAVA_PATH=/path/to/java or use --java_path."
+    local rem="JDK version $major_ver is incompatible with BQMS Validation due to Hadoop security manager changes. Please install JDK 17 or 21 and use --java_path."
     add_check_result "validation_jdk_compatibility" "FAIL" \
       "Validation JDK version $ver_str (Major $major_ver) at $java_bin is incompatible (>= 23)." "$rem"
   else
-    local rem="Validation JDK major version $major_ver at $java_bin is outside recommended range (11-21). Please install JDK 17 or 21 and set VALIDATION_JAVA_PATH or use --java_path."
+    local rem="Validation JDK major version $major_ver at $java_bin is outside recommended range (11-21). Please install JDK 17 or 21 and use --java_path."
     add_check_result "validation_jdk_compatibility" "FAIL" \
       "Validation JDK version $ver_str (Major $major_ver) at $java_bin is outside compatible range (11-21)." "$rem"
   fi
@@ -237,16 +231,13 @@ check_bqms_validation_cli() {
   if [[ -n "$VALIDATION_CLI_PATH_ARG" ]]; then
     cli_bin="$VALIDATION_CLI_PATH_ARG"
     source="--validation_cli_path flag"
-  elif [[ -n "${AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH:-}" ]]; then
-    cli_bin="$AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH"
-    source="AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH env var"
   elif [[ -n "${HOME:-}" && -x "${HOME}/bin/bqms-validation/run" ]]; then
     cli_bin="${HOME}/bin/bqms-validation/run"
     source="default ~/bin/bqms-validation/run"
   fi
 
   if [[ -z "$cli_bin" || ! -x "$cli_bin" ]]; then
-    local rem="Download and install BQMS validation CLI binary 'run' to ~/bin/bqms-validation/run or specify path with --validation_cli_path / AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH."
+    local rem="Download and install BQMS validation CLI binary 'run' to ~/bin/bqms-validation/run or specify path with --validation_cli_path."
     add_check_result "bqms_validation_cli" "FAIL" \
       "BQMS Validation CLI binary 'run' not found at expected paths or not executable." "$rem"
     return
@@ -269,9 +260,6 @@ check_dbx_dumper_cli() {
   if [[ -n "$DBX_DUMP_PATH_ARG" ]]; then
     cli_bin="$DBX_DUMP_PATH_ARG"
     source="--dbx_dump_path flag"
-  elif [[ -n "${AGENTIC_MIGRATIONS_DBX_DUMP_PATH:-}" ]]; then
-    cli_bin="$AGENTIC_MIGRATIONS_DBX_DUMP_PATH"
-    source="AGENTIC_MIGRATIONS_DBX_DUMP_PATH env var"
   elif command -v dbx-dump >/dev/null 2>&1; then
     cli_bin="$(command -v dbx-dump)"
     source="system PATH"
@@ -296,7 +284,7 @@ check_dbx_dumper_cli() {
     return
   fi
 
-  local rem="Install dbx-dumper ('uv tool install \"dbx-dumper>=0.1.5,<0.2\"', see ## Tool Bootstrap in gcp-da-migration-doctor) so dbx-dump is on PATH, or specify a local binary via --dbx_dump_path / AGENTIC_MIGRATIONS_DBX_DUMP_PATH."
+  local rem="Install dbx-dumper ('uv tool install \"dbx-dumper>=0.1.5,<0.2\"', see ## Tool Bootstrap in gcp-da-migration-doctor) so dbx-dump is on PATH, or specify a local binary via --dbx_dump_path."
   add_check_result "dbx_dumper_cli" "FAIL" \
     "dbx-dump is not installed on PATH." "$rem"
 }
@@ -305,7 +293,7 @@ check_migration_cli_tools() {
   local missing_tools=()
   local broken_tools=()
   local found_tools=()
-  local tablemap_override="${TABLEMAP_PATH_ARG:-${AGENTIC_MIGRATIONS_TABLEMAP_PATH:-}}"
+  local tablemap_override="$TABLEMAP_PATH_ARG"
   local tablemap_override_note=""
 
   local tool
@@ -373,45 +361,103 @@ check_migration_cli_tools() {
   fi
 }
 
+# Passes only for a Databricks CLI profile: `--databricks_profile`, else
+# `DATABRICKS_CONFIG_PROFILE`, else any listed profile. `DATABRICKS_HOST`,
+# `DATABRICKS_TOKEN` and a `DATABRICKS_CONFIG_PROFILE` other than
+# `--databricks_profile` can override that profile, and the development guards
+# refuse them, so any of them makes the check a WARN at best.
 check_databricks_auth() {
-  if [[ -n "$DATABRICKS_PROFILE_ARG" ]]; then
-    if command -v databricks >/dev/null 2>&1; then
-      if databricks auth profiles 2>/dev/null | awk '!(NR == 1 && $1 == "Name" && $2 == "Host") {print $1}' | grep -Fxq -- "$DATABRICKS_PROFILE_ARG" || databricks auth describe --profile "$DATABRICKS_PROFILE_ARG" >/dev/null 2>&1; then
-        add_check_result "databricks_auth" "PASS" \
-          "Databricks profile '$DATABRICKS_PROFILE_ARG' is configured." ""
-        return
-      fi
+  local profiles="" profiles_out
+  if command -v databricks >/dev/null 2>&1 && \
+     profiles_out="$(databricks auth profiles 2>/dev/null)"; then
+    # Profile names, without the header row, blank lines and CRs. The `Valid`
+    # column is intentionally not filtered: Databricks CLI runs a live network
+    # check and prints `NO` when offline or behind a VPN as well as when a
+    # token is expired.
+    profiles="$(printf '%s\n' "$profiles_out" | awk '
+      {
+        sub(/\r$/, "")
+        if (!NF) next
+        if (!seen) {
+          seen = 1
+          if ($1 == "Name" && $2 == "Host") next
+        }
+        print $1
+      }')"
+  fi
+
+  local requested_profile="${DATABRICKS_PROFILE_ARG:-${DATABRICKS_CONFIG_PROFILE:-}}"
+  local from_env=0
+  if [[ -z "$DATABRICKS_PROFILE_ARG" && -n "${DATABRICKS_CONFIG_PROFILE:-}" ]]; then
+    from_env=1
+  fi
+
+  local found=0 found_msg missing_msg
+  if [[ -n "$requested_profile" ]]; then
+    found_msg="Databricks profile '$requested_profile' is configured."
+    if [[ $from_env -eq 1 ]]; then
+      missing_msg="Databricks profile '$requested_profile' (from DATABRICKS_CONFIG_PROFILE) is not configured."
+    else
+      missing_msg="Databricks profile '$requested_profile' is not configured."
     fi
-    if [[ -n "${DATABRICKS_HOST:-}" && -n "${DATABRICKS_TOKEN:-}" ]]; then
-      add_check_result "databricks_auth" "PASS" \
-        "Databricks auth configured via DATABRICKS_HOST and DATABRICKS_TOKEN env vars." ""
-      return
+    if [[ -n "$profiles" ]]; then
+      local profile
+      while IFS= read -r profile; do
+        if [[ "$profile" == "$requested_profile" ]]; then
+          found=1
+          break
+        fi
+      done <<< "$profiles"
     fi
-    local rem="Run 'databricks auth login --profile $DATABRICKS_PROFILE_ARG' or set DATABRICKS_HOST and DATABRICKS_TOKEN environment variables."
-    add_check_result "databricks_auth" "FAIL" \
-      "Databricks authentication profile '$DATABRICKS_PROFILE_ARG' not found or inactive." "$rem"
+  else
+    found_msg="Databricks CLI authentication profile(s) detected."
+    missing_msg="No Databricks CLI authentication profiles detected."
+    if [[ -n "$profiles" ]]; then
+      found=1
+    fi
+  fi
+
+  # Names of the set variables that override the profile, as "A, B and C".
+  local overrides=""
+  if [[ -n "${DATABRICKS_HOST:-}" ]]; then
+    overrides="DATABRICKS_HOST"
+  fi
+  if [[ -n "${DATABRICKS_TOKEN:-}" ]]; then
+    overrides="${overrides:+${overrides}, }DATABRICKS_TOKEN"
+  fi
+  if [[ -n "$DATABRICKS_PROFILE_ARG" && -n "${DATABRICKS_CONFIG_PROFILE:-}" && \
+        "$DATABRICKS_CONFIG_PROFILE" != "$DATABRICKS_PROFILE_ARG" ]]; then
+    overrides="${overrides:+${overrides}, }DATABRICKS_CONFIG_PROFILE"
+  fi
+  if [[ "$overrides" == *", "* ]]; then
+    overrides="${overrides%, *} and ${overrides##*, }"
+  fi
+
+  local guards_label="development guards (e.g. gcp-dama-cross-env-runner, gcp-am-prepare-test-data)"
+  if [[ $found -eq 1 ]]; then
+    if [[ -z "$overrides" ]]; then
+      add_check_result "databricks_auth" "PASS" "$found_msg" ""
+    else
+      add_check_result "databricks_auth" "WARN" \
+        "${found_msg} The environment also sets ${overrides}, which can override the profile and which the ${guards_label} refuse." \
+        "Unset ${overrides} so the Databricks CLI and ${guards_label} use the configured profile."
+    fi
     return
   fi
 
-  if [[ -n "${DATABRICKS_HOST:-}" && -n "${DATABRICKS_TOKEN:-}" ]]; then
-    add_check_result "databricks_auth" "PASS" \
-      "Databricks auth configured via DATABRICKS_HOST and DATABRICKS_TOKEN environment variables." ""
+  local rem="Run 'databricks auth login --host <workspace-url> --profile ${requested_profile:-<name>}' to authenticate the Databricks CLI with OAuth"
+  if [[ $from_env -eq 1 ]]; then
+    rem="${rem} (or unset DATABRICKS_CONFIG_PROFILE)"
+  fi
+  if [[ -n "$overrides" ]]; then
+    rem="${rem}, then unset ${overrides}"
+  fi
+  if [[ -z "$requested_profile" && -n "${DATABRICKS_HOST:-}" && -n "${DATABRICKS_TOKEN:-}" ]]; then
+    add_check_result "databricks_auth" "WARN" \
+      "${missing_msg} The environment sets ${overrides}, which the ${guards_label} refuse." "${rem}."
     return
   fi
-
-  if command -v databricks >/dev/null 2>&1; then
-    local profiles_out
-    profiles_out="$(databricks auth profiles 2>/dev/null || true)"
-    if [[ -n "$profiles_out" ]]; then
-      add_check_result "databricks_auth" "PASS" \
-        "Databricks CLI authentication profile(s) detected." ""
-      return
-    fi
-  fi
-
-  local rem="Run 'databricks auth login' to authenticate Databricks CLI, or set DATABRICKS_HOST and DATABRICKS_TOKEN environment variables."
-  add_check_result "databricks_auth" "FAIL" \
-    "No Databricks authentication credentials or profiles detected." "$rem"
+  add_check_result "databricks_auth" "FAIL" "$missing_msg" "${rem}."
 }
 
 check_gcp_adc() {
@@ -551,13 +597,13 @@ check_validation_config_secrets() {
 TABLEMAP_PACKAGE="gcp-dama-tools[cli]>=0.1.0,<0.2"
 
 # Sets TABLEMAP_CMD to the command that runs `gcp-dama-tablemap`: the
-# --tablemap_path flag, AGENTIC_MIGRATIONS_TABLEMAP_PATH, `gcp-dama-tablemap` in
-# PATH, then `uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2`. Returns 1 (with
+# --tablemap_path flag, `gcp-dama-tablemap` in PATH, then
+# `uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2`. Returns 1 (with
 # TABLEMAP_CMD_ERROR set) when none of them is usable.
 resolve_tablemap_cmd() {
   TABLEMAP_CMD=()
   TABLEMAP_CMD_ERROR=""
-  local cli_bin="${TABLEMAP_PATH_ARG:-${AGENTIC_MIGRATIONS_TABLEMAP_PATH:-}}"
+  local cli_bin="$TABLEMAP_PATH_ARG"
   if [[ -n "$cli_bin" ]]; then
     if [[ ! -f "$cli_bin" || ! -x "$cli_bin" ]]; then
       TABLEMAP_CMD_ERROR="gcp-dama-tablemap binary at $cli_bin is not executable."
@@ -601,7 +647,7 @@ has_snowflake_workspace_files() {
 # tables. Mapping configs are not validated, because BQMS validates them.
 run_snowflake_check_helper() {
   local search_dir="$1"
-  local rem_install="Install gcp-dama-tools ('uv tool install \"gcp-dama-tools[cli,lineage]>=0.1.0,<0.2\"', see ## Tool Bootstrap in gcp-da-migration-doctor) or ensure uvx can run 'uvx --from ${TABLEMAP_PACKAGE} gcp-dama-tablemap' from PyPI, or point --tablemap_path / AGENTIC_MIGRATIONS_TABLEMAP_PATH at a gcp-dama-tablemap binary."
+  local rem_install="Install gcp-dama-tools ('uv tool install \"gcp-dama-tools[cli,lineage]>=0.1.0,<0.2\"', see ## Tool Bootstrap in gcp-da-migration-doctor) or ensure uvx can run 'uvx --from ${TABLEMAP_PACKAGE} gcp-dama-tablemap' from PyPI, or point --tablemap_path at a gcp-dama-tablemap binary."
 
   if ! resolve_tablemap_cmd; then
     add_check_result "snowflake_workspace_readiness" "FAIL" \
@@ -709,6 +755,35 @@ check_snowflake_workspace() {
   fi
 }
 
+# Escapes JSON special characters and ASCII control bytes (0x01-0x1f).
+# Uses LC_ALL=C so multi-byte UTF-8 sequences pass through unchanged.
+json_escape() {
+  LC_ALL=C awk '
+    BEGIN {
+      ORS = ""
+      for (i = 1; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (i == 8) esc[c] = "\\b"
+        else if (i == 9) esc[c] = "\\t"
+        else if (i == 10) esc[c] = "\\n"
+        else if (i == 12) esc[c] = "\\f"
+        else if (i == 13) esc[c] = "\\r"
+        else esc[c] = sprintf("\\u%04x", i)
+      }
+      esc["\\"] = "\\\\"
+      esc["\""] = "\\\""
+    }
+    NR > 1 { print "\\n" }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        ch = substr($0, i, 1)
+        print (ch in esc) ? esc[ch] : ch
+      }
+    }
+  '
+}
+
 generate_json_output() {
   local overall_status="$1"
   local json="{"$'\n'"  \"status\": \"${overall_status}\","$'\n'"  \"checks\": ["$'\n'
@@ -720,8 +795,10 @@ generate_json_output() {
     local det="${CHECK_DETAILS[i]}"
     local rem="${CHECK_REMEDIATIONS[i]}"
 
-    det="$(printf '%s' "$det" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-    rem="$(printf '%s' "$rem" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    det="$(printf '%s.' "$det" | json_escape)"
+    det="${det%.}"
+    rem="$(printf '%s.' "$rem" | json_escape)"
+    rem="${rem%.}"
 
     json+="    {"$'\n'
     json+="      \"name\": \"${name}\","$'\n'

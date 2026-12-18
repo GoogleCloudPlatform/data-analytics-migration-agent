@@ -32,14 +32,16 @@ Databricks job, including both code and data (tables).
     located inside the specific environment directory being migrated (e.g., your
     reference environment).
 
-2.  **Live Dependency Resolution (Optional During Offline Planning)**: When a
-    live Databricks CLI profile is available for a job the user explicitly asked
-    to plan or migrate (or a new job added to an existing plan), run the
-    dependency resolution CLI to find recursive `%run` notebooks, Python files,
-    and local packages used by the job. During offline/dump-only Phase 2
-    planning—and for related jobs discovered via `jobs_lineage.json`—skip this
-    live workspace call and rely on dumped `jobs/[job-id].json` task paths,
-    local dumped `code/`, and Step 1.3 (`gcp-dama-get-job-table-lineage`) below:
+2.  **Live Dependency Resolution (Optional, Development Profiles Only)**: When a
+    live Databricks CLI profile for the development environment
+    (`gcp-da-migration/references/environments.md` §2) is available for a job
+    the user explicitly asked to plan or migrate (or a new job added to an
+    existing plan), run the dependency resolution CLI to find recursive `%run`
+    notebooks, Python files, and local packages used by the job. For every other
+    environment, offline/dump-only Phase 2 planning, and related jobs discovered
+    via `jobs_lineage.json`, skip this live workspace call and rely on dumped
+    `jobs/[job-id].json` task paths, local dumped `code/`, and Step 1.3
+    (`gcp-dama-get-job-table-lineage`) below:
 
     ```bash
     gcp-dama-resolve-job-dependencies \
@@ -143,17 +145,16 @@ We do **not** migrate raw production data directly.
           < gcp/ddl/<dataset>/<table>.sql
         ```
 
-        Run this only in the development environment (`development: true` and
-        not `reference: true`); every other environment is read-only for the
-        agent and changes only through the customer's CI/CD (see
-        `gcp-da-migration/references/environments.md`). The mapped `targetName`
-        carries the reference project, because the mappings are compiled from
-        the reference environment, so use only its dataset and table parts.
-        Later development runs and checks do the same: the table mappings in
-        Step 6, the DAG run in Step 8.B.4, the validation config in Step 9.B.2
-        and `bq show` in Step 9.B.5 use the development project in place of the
-        `targetName` project. If the development schema changes, drop and
-        re-create the development table.
+        Run this only in the development environment
+        (`gcp-da-migration/references/environments.md` §2); the other
+        environments get these DDL files through CI/CD (item 4). The mapped
+        `targetName` carries the reference project, because the mappings are
+        compiled from the reference environment, so use only its dataset and
+        table parts. Later development runs and checks do the same: the table
+        mappings in Step 6, the DAG run in Step 8.B.4, the validation config in
+        Step 9.B.2 and `bq show` in Step 9.B.5 use the development project in
+        place of the `targetName` project. If the development schema changes,
+        drop and re-create the development table.
 2.  **Test Environments Provisioning (Synthetic Seeding)**:
 
     *   Do not use pre-existing database tables or standard sample datasets
@@ -178,12 +179,9 @@ We do **not** migrate raw production data directly.
     9.B.2 below, and execute it to verify the baseline data (Test Databricks vs.
     GCP).
 4.  **Non-Development Environments (QA, Staging, Reference, Production)**: Never
-    create, alter or drop tables there; apply the item 1 DDL files only as item
-    1 says. Run this only in the development environment (`development: true`
-    and not `reference: true`); every other environment is read-only for the
-    agent and changes only through the customer's CI/CD (see
-    `gcp-da-migration/references/environments.md`). For the non-development
-    environments, instead:
+    create, alter, or drop tables there, and never connect to them: they get no
+    live agent access and change only through the customer's CI/CD
+    (`gcp-da-migration/references/environments.md` §2). Instead:
 
     *   Hand over the item 1 DDL files under `gcp/ddl/` for every migrated
         table, without checking which tables already exist there. CI/CD applies
@@ -279,7 +277,11 @@ gcp-dama-generate-dag-skeleton <PATH_TO_DATABRICKS_JOB_JSON> \
 ```
 
 This tool guarantees correct, topologically sorted bitshifts (`>>`) and fully
-sanitized task/DAG identifiers conforming to Airflow standards.
+sanitized task/DAG identifiers conforming to Airflow standards. Pass the dumped
+`jobs/[job-id].json` path. Given a numeric job ID and `--profile` for a job that
+is not in the local dump, the tool fetches it from the live Jobs API, so pass
+`--profile` only for the development workspace
+(`gcp-da-migration/references/environments.md` §2).
 
 #### Step B: Cognitive Translation (AI Skill)
 
@@ -416,15 +418,20 @@ strategy combined with mapping-driven validation and target schema assertions.
 4.  Execute the `gcp-dama-cross-env-runner` CLI tool to automate Databricks
     deployment, run both pipelines side-by-side (executing the Composer DAG via
     `dags test` while keeping it paused so no catch-up scheduled run fires), and
-    automatically run downstream validation.
+    automatically run downstream validation. The runner removes the job's
+    schedule, triggers, notifications and `run_as`, deploys the bundle in
+    development mode and destroys it after the run. If teardown fails (exit 1),
+    do not re-run the pipeline; ask the user before cleaning up the remaining
+    bundle. If an older runner version previously deployed the job before
+    stricter bundle-name sanitization, ask the user before deleting that legacy
+    bundle manually.
 
-    Run this only in the development environment (`development: true` and not
-    `reference: true`); every other environment is read-only for the agent and
-    changes only through the customer's CI/CD. The runner deploys the job to
-    Databricks, runs the customer's notebooks there and executes the DAG in
-    Composer via `dags test`, so it refuses any target outside the development
-    environment. It checks these prerequisites and exits with an error when one
-    is missing:
+    Run this only in the development environment
+    (`gcp-da-migration/references/environments.md` §2). The runner deploys the
+    job to Databricks, runs the customer's notebooks there and executes the DAG
+    in Composer via `dags test`, so it refuses any target outside the
+    development environment. It checks these prerequisites and exits with an
+    error when one is missing:
 
     *   The development Databricks system in `source/environments.yaml` sets
         `validationCatalogSuffix`, and the job has at least one parameter whose

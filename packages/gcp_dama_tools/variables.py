@@ -115,8 +115,9 @@ def _parse_dotenv_value(raw: str, location: str) -> str:
     return _INLINE_COMMENT_RE.split(raw, maxsplit=1)[0].strip()
   remainder = remainder.strip()
   if remainder and not remainder.startswith("#"):
+    # The text itself is left out: it can be the rest of a secret.
     raise ConfigSyntaxError(
-        f"{location}: unexpected characters after quoted value: {remainder!r}"
+        f"{location}: unexpected characters after the closing quote"
     )
   return value
 
@@ -150,8 +151,9 @@ def parse_dotenv(text: str, *, source: str = "<string>") -> dict[str, str]:
     key, separator, raw_value = stripped.partition("=")
     key = key.strip()
     if not separator or not _DOTENV_KEY_RE.fullmatch(key):
+      # The line itself is left out: it can hold a secret.
       raise ConfigSyntaxError(
-          f"{location}: expected KEY=VALUE, got {line.strip()!r}"
+          f"{location}: expected KEY=VALUE, where KEY matches {_VARIABLE_NAME}"
       )
     resolved[key] = _parse_dotenv_value(raw_value, location)
   return resolved
@@ -178,6 +180,10 @@ def load_dotenv_files(root: pathlib.Path | str) -> dict[str, str]:
       continue
     try:
       text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+      # `str(e)` and `from None`: `repr(e)` and `e.object` hold the entire raw
+      # `.env` file buffer.
+      raise ConfigReadError(f"{path} is not valid UTF-8: {e}") from None
     except OSError as e:
       raise ConfigReadError(f"Failed to read {path}") from e
     resolved.update(parse_dotenv(text, source=str(path)))

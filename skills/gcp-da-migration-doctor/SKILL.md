@@ -119,18 +119,27 @@ credentials:
     Validation tool.
 3.  **BQMS Validation CLI**: The `run` binary used for data equality validation.
 4.  **Databricks Dumper CLI (`dbx-dump`)**: Verified by checking an explicit
-    binary override (`--dbx_dump_path` / `AGENTIC_MIGRATIONS_DBX_DUMP_PATH`) or
-    `dbx-dump` on `PATH` (fails with bootstrap remediation when missing).
+    binary override (`--dbx_dump_path`) or `dbx-dump` on `PATH` (fails with
+    bootstrap remediation when missing).
 5.  **Migration CLI Tools (`gcp-dama-*`, `gcp-spark-utils`,
     `gcp-spark-utils-mapper-cli`)**: Verified on `PATH` (`gcp-dama-tablemap`,
     `gcp-dama-action-ledger`, `gcp-dama-validate-metadata`,
     `gcp-dama-validate-gcp-metadata`, `gcp-dama-code-lineage`,
-    `gcp-spark-utils`, `gcp-spark-utils-mapper-cli`; `--tablemap_path` /
-    `AGENTIC_MIGRATIONS_TABLEMAP_PATH` also satisfies `gcp-dama-tablemap`), and
-    smoke-tested for required extras (`gcp-dama-code-lineage --help` for
-    `[lineage]`, `gcp-spark-utils-mapper-cli --only_check_flags` for `[cli]`).
-6.  **Databricks Authentication**: Valid authentication profiles or environment
-    variables (`DATABRICKS_HOST`, `DATABRICKS_TOKEN`).
+    `gcp-spark-utils`, `gcp-spark-utils-mapper-cli`; `--tablemap_path` also
+    satisfies `gcp-dama-tablemap`), and smoke-tested for required extras
+    (`gcp-dama-code-lineage --help` for `[lineage]`,
+    `gcp-spark-utils-mapper-cli --only_check_flags` for `[cli]`).
+6.  **Databricks Authentication**: A Databricks CLI profile (the
+    `--databricks_profile` one, else `DATABRICKS_CONFIG_PROFILE` if set, or any
+    profile when neither is set), set up with OAuth
+    (`databricks auth login --host <workspace-url> --profile <name>`).
+    `DATABRICKS_HOST`, `DATABRICKS_TOKEN`, or a `DATABRICKS_CONFIG_PROFILE`
+    other than `--databricks_profile` make the check a WARN even with a profile,
+    because they can override it and the development guards (such as in
+    `gcp-dama-cross-env-runner` and `gcp-am-prepare-test-data`) refuse them.
+    When no profile is requested and none is listed, `DATABRICKS_HOST` and
+    `DATABRICKS_TOKEN` together are a WARN; anything else fails (including a
+    requested profile that is missing).
 7.  **GCP Application Default Credentials (ADC)**: Valid GCP credentials for
     BigQuery/Cloud Storage access.
 8.  **Workspace Structure (Optional)**: Directory hierarchy verification when
@@ -166,9 +175,8 @@ credentials:
         tools (process environment, `.env.local`, `.env`, then the default).
         Neither the helper nor the doctor validates the mapping configs: BQMS
         does that during metadata translation.
-    -   The doctor runs `gcp-dama-tablemap` from `--tablemap_path` /
-        `AGENTIC_MIGRATIONS_TABLEMAP_PATH`, else from `PATH`, else via
-        `uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2`
+    -   The doctor runs `gcp-dama-tablemap` from `--tablemap_path`, else from
+        `PATH`, else via `uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2`
         (installed from PyPI).
         `snowflake_workspace_readiness` fails when none of them can produce a
         JSON report.
@@ -214,20 +222,16 @@ installed directory path while keeping workspace paths such as
 ### Command-Line Arguments
 
 -   `--java_path <path>`: Custom JDK path designated specifically for the BQMS
-    Validation tool (overrides `VALIDATION_JAVA_PATH`, `JAVA_HOME`, and system
-    `java`).
+    Validation tool (overrides `JAVA_HOME` and system `java`).
 -   `--validation_cli_path <path>`: Custom path to BQMS Validation binary `run`
-    (overrides `AGENTIC_MIGRATIONS_VALIDATION_CLI_PATH` and default
-    `~/bin/bqms-validation/run`).
+    (overrides default `~/bin/bqms-validation/run`).
 -   `--dbx_dump_path <path>`: Explicit local binary override for `dbx-dump`
-    (also configurable via `AGENTIC_MIGRATIONS_DBX_DUMP_PATH`; bypasses the
-    default `PATH` check).
+    (bypasses the default `PATH` check).
 -   `--workspace_dir <dir>`: Optional path to migration workspace root
     directory.
 -   `--databricks_profile <profile>`: Specific Databricks CLI profile to verify.
 -   `--tablemap_path <path>`: Local `gcp-dama-tablemap` binary for the Snowflake
-    checks (also configurable via `AGENTIC_MIGRATIONS_TABLEMAP_PATH`; default:
-    `gcp-dama-tablemap` in `PATH`, else
+    checks (default: `gcp-dama-tablemap` in `PATH`, else
     `uvx --from gcp-dama-tools[cli]>=0.1.0,<0.2`).
 -   `--json`: Output structured JSON on stdout (enabled by default).
 -   `--help` / `-h`: Display comprehensive help message.

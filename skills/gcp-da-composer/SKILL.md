@@ -106,6 +106,7 @@ processing, use Dataproc Serverless.
                     # Add Spark properties here if needed
                     # IMPORTANT: Avoid manual spark-bigquery JARs on Serverless 2.x
                     # Delta Lake support (e.g., Dataproc Serverless 2.1: delta-spark_2.12:2.4.0, 2.2: delta-spark_2.13:3.2.0, 2.3: delta-spark_2.13:3.2.1)
+                    # Default Delta JAR source; when pre-staged Delta JAR URIs, a custom container image, or spark.jars.ivySettings are provided, use them instead and omit this (see gcp-da-hosted-spark).
                     "spark.jars.packages": "io.delta:delta-spark_2.13:3.2.1",
                     "spark.sql.extensions": "io.delta.sql.DeltaSparkSessionExtension",
                     "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog",

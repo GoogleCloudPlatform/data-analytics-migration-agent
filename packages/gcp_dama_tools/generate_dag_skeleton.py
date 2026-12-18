@@ -133,7 +133,7 @@ def _save_job_json(
   redact_secrets = getattr(dbx_jobs, "redact_secrets", None)
   if not callable(redact_secrets):
     logging.error(
-        "Saving job %s needs dbx-dumper>=0.1.5, which has redact_secrets;"
+        "Saving job %s needs dbx-dumper>=0.1.6, which has redact_secrets;"
         " upgrade dbx-dumper. Nothing was saved.",
         input_source,
     )

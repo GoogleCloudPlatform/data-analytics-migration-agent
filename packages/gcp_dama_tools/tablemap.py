@@ -36,6 +36,11 @@ Subcommands:
     `source/<env>/snowflake/<accountId>/metadata/`.
   check-snowflake: Checks the mappings and dumps of the reference environment's
     Snowflake systems (see `snowflake_check`).
+  apply-ddl: Runs a BigQuery DDL file of schema-only `CREATE [OR REPLACE] TABLE`
+    and `DROP TABLE` statements with `bq query` in the exclusive project of the
+    development environment of `gcp/environments.yaml`, refusing other
+    statements, CTAS, external resource clauses/options, and tables of other
+    projects.
 
 Typical Usage:
   $ gcp-dama-tablemap build --technology databricks
@@ -58,10 +63,13 @@ from collections.abc import (
 import contextlib
 import dataclasses
 import hashlib
+import itertools
 import json
+import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any, Literal, TypeGuard
@@ -2331,6 +2339,221 @@ def check_snowflake_command(args: argparse.Namespace) -> int:
   return 1 if status == snowflake_check.Status.FAIL else 0
 
 
+# GoogleSQL backtick-quoted identifiers (group 1, kept), comments, and string
+# and bytes literals (removed) of a DDL file checked by `apply-ddl`.
+_DDL_LEXEME_RE = re.compile(
+    "\n".join([
+        (
+            r"(`(?:[^`\\\r\n]|\\(?:\r\n|.))*`)                # Backtick"
+            r" identifier"
+        ),
+        r"| --[^\r\n]*                                    # Dash line comment",
+        r"| \#[^\r\n]*                                    # Hash line comment",
+        r"| /\*.*?\*/                                     # Block comment",
+        (
+            r"| (?:(?<![A-Za-z0-9_])(?:[rR][bB]?|[bB][rR]?))? # Optional r/b"
+            r" prefix"
+        ),
+        (
+            r"  (?: '''(?:\\(?:\r\n|.)|[^\\])*?'''            # Triple"
+            r" single-quoted"
+        ),
+        (
+            r'    | """(?:\\(?:\r\n|.)|[^\\])*?"""            # Triple'
+            r" double-quoted"
+        ),
+        r"    | '(?:[^'\\\r\n]|\\(?:\r\n|.))*'            # Single-quoted",
+        r'    | "(?:[^"\\\r\n]|\\(?:\r\n|.))*"            # Double-quoted',
+        r"  )",
+    ]),
+    re.DOTALL | re.VERBOSE,
+)
+# Control characters outside tab, CR and LF (including ASCII backspace `\x08`,
+# which GoogleSQL treats as whitespace while Python `\s` does not).
+_DDL_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# Single-line backtick-quoted identifier without backslash escapes.
+_DDL_BACKTICK_RE = re.compile(r"`[^`\\\r\n]*`")
+# Stray quote or block-comment opener left outside matched backtick identifiers.
+_DDL_STRAY_DELIM_RE = re.compile(r"['\"`]|/\*")
+# A part of a dotted path: a backtick-quoted identifier, which may also hold a
+# whole dotted path, or a bare name, which may contain `-` (`my-project`).
+_DDL_PATH_PART = r"`[^`\\\r\n]*`|[\w-]+"
+_DDL_PATH_PART_RE = re.compile(_DDL_PATH_PART)
+_DDL_PATH_RE = re.compile(
+    rf"(?:{_DDL_PATH_PART})(?:\s*\.\s*(?:{_DDL_PATH_PART}))*"
+)
+# The statement kinds that `apply-ddl` runs.
+_DDL_STATEMENT_RE = re.compile(
+    r"\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?TABLE|DROP\s+TABLE)\b"
+    r"(?!\s+FUNCTION\b)",
+    re.IGNORECASE,
+)
+# Top-level `AS` introduces a CTAS query clause; `AS` inside parentheses (such
+# as `CAST(x AS DATE)` or generated columns) stays allowed.
+_DDL_TOP_LEVEL_AS_RE = re.compile(r"\bAS\b", re.IGNORECASE)
+# Query and external-connection keywords disallowed in schema-only DDL.
+_DDL_FORBIDDEN_KEYWORD_RE = re.compile(
+    r"\bSELECT\b|\bWITH\s+CONNECTION\b", re.IGNORECASE
+)
+# Function calls and table options / named arguments that accept cross-project
+# resource names inside string literals (which `_DDL_LEXEME_RE` strips).
+_DDL_FORBIDDEN_EXTERNAL_REF_RE = re.compile(
+    r"(?:`(?:EXTERNAL_QUERY|KEYSET_CHAIN)`"
+    r"|\b(?:EXTERNAL_QUERY|KEYSET_CHAIN))\s*\("
+    r"|(?:`(?:connection_id|storage_uri|kms_key_name|uris)`"
+    r"|\b(?:connection_id|storage_uri|kms_key_name|uris))\s*(?:=>|=)",
+    re.IGNORECASE,
+)
+
+
+def _top_level_sql(sql: str) -> str:
+  """Returns `sql` with parenthesized sections replaced by spaces."""
+  parts: list[str] = []
+  depth = 0
+  for ch in sql:
+    if ch == "(":
+      depth += 1
+      parts.append(" ")
+    elif ch == ")":
+      depth = max(0, depth - 1)
+      parts.append(" ")
+    elif depth == 0:
+      parts.append(ch)
+  return "".join(parts)
+
+
+def _development_project(
+    project_root: pathlib.Path, gcp_env: str | None
+) -> str:
+  """Returns the exclusive project of the development environment."""
+  config = environments_config.load_gcp_environments(project_root)
+  _, project_id = environments_config.resolve_development_gcp_project(
+      config, gcp_env, flag_name="--gcp-env"
+  )
+  return project_id
+
+
+def _keep_ddl_backtick_or_space(lexeme: re.Match[str]) -> str:
+  """Keeps unescaped backtick identifiers and replaces other lexemes."""
+  backtick = lexeme[1]
+  if backtick is not None:
+    if "\\" in backtick:
+      raise ValueError(
+          f"Backslash escapes in quoted identifier {backtick!r} are not"
+          " allowed by apply-ddl."
+      )
+    return backtick
+  return " "
+
+
+def _check_ddl(ddl: str, project_id: str) -> None:
+  """Refuses DDL other than table DDL in the development project.
+
+  Comments and string literals are skipped. Every statement must start with
+  `CREATE [OR REPLACE] TABLE` or `DROP TABLE` (not `TABLE FUNCTION`), so
+  session variables, dynamic SQL, schema DDL, data exports, DML and scripts
+  cannot reach other projects. Every dotted path of three or more parts must
+  name `project_id` as its full project prefix, so struct field paths such as
+  `t.col.field` are refused too.
+
+  Args:
+    ddl: GoogleSQL DDL script.
+    project_id: Project of the development environment.
+
+  Raises:
+    ValueError: If the script contains disallowed control characters, unclosed
+      quotes/comments, backslash escapes inside backticks, a statement of
+      another kind, or a path of three or more parts naming another project.
+  """
+  code = _DDL_LEXEME_RE.sub(_keep_ddl_backtick_or_space, ddl)
+  if _DDL_CONTROL_CHAR_RE.search(code):
+    raise ValueError(
+        "Disallowed control characters in DDL are not allowed by apply-ddl."
+    )
+  unquoted = _DDL_BACKTICK_RE.sub(" ", code)
+  if _DDL_STRAY_DELIM_RE.search(unquoted):
+    raise ValueError(
+        "Unclosed quote, backtick, or block comment in DDL is not allowed by"
+        " apply-ddl."
+    )
+  statements_code = _DDL_BACKTICK_RE.sub(lambda m: m[0].replace(";", " "), code)
+  for statement in statements_code.split(";"):
+    words = statement.split()
+    if words and not _DDL_STATEMENT_RE.match(statement):
+      # Names the leading keywords, such as `CREATE SCHEMA` or
+      # `CREATE OR REPLACE TABLE FUNCTION`.
+      keywords = (
+          " ".join(itertools.takewhile(str.isalpha, words[:5])) or words[0]
+      )
+      raise ValueError(
+          "apply-ddl only runs CREATE [OR REPLACE] TABLE and DROP TABLE"
+          f" statements, not {keywords!r}."
+      )
+  if match := _DDL_FORBIDDEN_KEYWORD_RE.search(unquoted):
+    clause = " ".join(match[0].upper().split())
+    raise ValueError(
+        f"{clause!r} is not allowed by apply-ddl; only schema-only table DDL"
+        " without external resource references is permitted."
+    )
+  if _DDL_TOP_LEVEL_AS_RE.search(_top_level_sql(unquoted)):
+    raise ValueError(
+        "CREATE TABLE ... AS (CTAS) is not allowed by apply-ddl; only"
+        " schema-only table DDL is permitted."
+    )
+  if match := _DDL_FORBIDDEN_EXTERNAL_REF_RE.search(code):
+    token = match[0].rstrip("(=> \t\r\n").strip("`")
+    raise ValueError(
+        f"{token!r} is not allowed by apply-ddl; only schema-only table DDL"
+        " without external resource references is permitted."
+    )
+  for path in _DDL_PATH_RE.finditer(code):
+    parts: list[str] = []
+    for part in _DDL_PATH_PART_RE.findall(path[0]):
+      parts.extend(part[1:-1].split(".") if part.startswith("`") else [part])
+    if len(parts) >= 3:
+      named_project = ".".join(parts[:-2])
+      if "" in parts or named_project != project_id:
+        raise ValueError(
+            f"{path[0]!r} names project {named_project!r}, but apply-ddl only"
+            f" runs DDL in the development project {project_id!r}; write table"
+            " names as dataset.table."
+        )
+
+
+def apply_ddl_command(args: argparse.Namespace) -> int:
+  """Executes `tablemap apply-ddl --ddl-file FILE [--gcp-env ENV]`.
+
+  Args:
+    args: Parsed command-line arguments.
+
+  Returns:
+    The exit code of `bq query`, or 1 if the environment or the DDL file is
+    refused, in which case `bq` does not run.
+  """
+  try:
+    project_id = _development_project(project.get_project_root(), args.gcp_env)
+    ddl = pathlib.Path(args.ddl_file).read_bytes()
+    _check_ddl(ddl.decode("utf-8"), project_id)
+    bq_bin = shutil.which("bq") or "bq"
+    return subprocess.run(
+        [
+            bq_bin,
+            f"--bigqueryrc={os.devnull}",
+            f"--project_id={project_id}",
+            "--dataset_id=",
+            "query",
+            "--session_id=",
+            f"--connection_property=dataset_project_id={project_id}",
+            "--use_legacy_sql=false",
+        ],
+        input=ddl,
+        check=False,
+    ).returncode
+  except (environments_config.ConfigError, ValueError, OSError) as e:
+    sys.stderr.write(f"Error: {e}\n")
+    return 1
+
+
 def _mappings_dir(args: argparse.Namespace) -> pathlib.Path:
   """Returns `--mappings-dir`, defaulting to `<project root>/mappings`."""
   if args.mappings_dir:
@@ -2468,6 +2691,21 @@ _GET_DESCRIPTION = (
     '\n  columns:\n    - sourceName: "tx_amt"\n      sourceType:\n       '
     ' genericName: "NUMERIC"\n      targetName: "amount"\n     '
     ' targetType:\n        name: "BIGNUMERIC"'
+)
+
+_APPLY_DDL_DESCRIPTION = (
+    "Runs a BigQuery DDL file with `bq query --use_legacy_sql=false` in"
+    " the\nexclusive project of the development environment in"
+    " gcp/environments.yaml:\nthe --gcp-env environment, or the only one with"
+    " development: true and not\nreference: true (its project, else"
+    " bqms.project). Every non-development\nenvironment must set a different"
+    " project.\n\nEvery statement must be schema-only CREATE [OR REPLACE] TABLE"
+    " or DROP\nTABLE (no CTAS/SELECT, WITH CONNECTION, EXTERNAL_QUERY,"
+    " KEYSET_CHAIN, or\nconnection_id/storage_uri/kms_key_name/uris options),"
+    " and every dotted\npath of three or more parts must start with that"
+    " project; comments and\nstring literals are ignored. A file that breaks"
+    " these rules is refused\n(exit code 1, bq does not run); otherwise"
+    " apply-ddl exits with the exit\ncode of bq."
 )
 
 
@@ -2645,6 +2883,26 @@ def _add_check_snowflake_arguments(
   check_parser.set_defaults(func=check_snowflake_command)
 
 
+def _add_apply_ddl_arguments(apply_parser: argparse.ArgumentParser) -> None:
+  """Adds the arguments of the `apply-ddl` subcommand."""
+  apply_parser.add_argument(
+      "--ddl-file",
+      required=True,
+      help=(
+          "BigQuery DDL file (UTF-8) of CREATE [OR REPLACE] TABLE and DROP"
+          " TABLE statements to run."
+      ),
+  )
+  apply_parser.add_argument(
+      "--gcp-env",
+      help=(
+          "Development environment in gcp/environments.yaml (default: the"
+          " only one with development: true and not reference: true)."
+      ),
+  )
+  apply_parser.set_defaults(func=apply_ddl_command)
+
+
 def get_parser() -> argparse.ArgumentParser:
   """Returns the configured ArgumentParser for the CLI."""
   parser = argparse.ArgumentParser(
@@ -2693,6 +2951,18 @@ def get_parser() -> argparse.ArgumentParser:
               "Checks the mappings and dumps of the reference environment's"
               " Snowflake systems (exit code 1 on failures)."
           ),
+      )
+  )
+  _add_apply_ddl_arguments(
+      subparsers.add_parser(
+          "apply-ddl",
+          description=_APPLY_DDL_DESCRIPTION,
+          help=(
+              "Runs a DDL file of CREATE TABLE and DROP TABLE statements in"
+              " the project of the development environment (exit code 1 on"
+              " other statements or projects)."
+          ),
+          formatter_class=argparse.RawDescriptionHelpFormatter,
       )
   )
   return parser

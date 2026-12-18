@@ -26,6 +26,7 @@ import collections
 from collections.abc import Mapping, Sequence
 import concurrent.futures
 import dataclasses
+import enum
 import json
 import pathlib
 import re
@@ -33,6 +34,7 @@ import time
 from typing import Any, ClassVar
 
 from .. import concurrency
+from .. import console as console_lib
 from .. import ephemeral as ephemeral_lib
 from .. import errors
 from .. import layout as layout_lib
@@ -44,7 +46,10 @@ from .. import version
 from .. import warehouses as warehouses_lib
 from . import base
 
-_SECRET_REFERENCE_PREFIX = "{{secrets/"
+# A Databricks secret reference, matched in full so that it cannot shield
+# plaintext written after it.
+_SECRET_REFERENCE = r"\{\{secrets/[^{}/\s]+/[^{}\s]+\}\}"
+_SECRET_REFERENCE_PATTERN = re.compile(_SECRET_REFERENCE)
 
 # Keys are normalized (camelCase split, non-alphanumerics collapsed to "_")
 # before matching, and the match is anchored to the end of the key. Anchoring
@@ -54,19 +59,151 @@ _SENSITIVE_KEY_SUFFIX_PATTERN = re.compile(
     r"(?:^|_)(?:"
     r"password|passwd|pwd|passphrase|credential|credentials|"
     r"secret|token|apikey|accesskey|secretkey|accountkey|privatekey|"
+    r"sharedaccesskey|"
     r"(?:private|secret|access|account|api|auth|encryption|signing)_key"
     r")$"
 )
-# `fs.azure.account.key.<account>.blob.core.windows.net` puts the account name
-# after the sensitive part, so it needs a prefix rule.
-_SENSITIVE_KEY_PREFIX_PATTERN = re.compile(r"^fs_azure_account_key(?:_|$)")
+# Hadoop's Azure settings put the storage account after the sensitive part
+# (`fs.azure.account.key.<account>.dfs.core.windows.net`), and a cluster's
+# `spark_conf` prefixes them with `spark.hadoop.`, so they need a rule of
+# their own. `fs.azure.sas.token.provider.type` (global or account-scoped) names
+# a class, not a token.
+_SENSITIVE_AZURE_KEY_PATTERN = re.compile(
+    r"^(?:spark_hadoop_)?fs_azure_(?:"
+    r"account_key|account_oauth2_client_secret|account_oauth2_refresh_token|"
+    r"account_oauth2_user_password|encryption_encoded_client_provided_key|"
+    r"sas(?!_token_provider_type(?:_|$))"
+    r")(?:_|$)"
+)
 _CAMEL_BOUNDARY_PATTERN = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _NON_WORD_PATTERN = re.compile(r"[^0-9a-z]+")
-_INLINE_SECRET_PATTERN = re.compile(
-    r"(?i)((?:password|pwd|accountkey|sharedaccesssignature|secret)"
-    r"\s*=\s*)([^;&\"'\s]+)"
+# Single-argument `--flag=value`, `--conf=k=v`, or `-c=k=v` list items, plus
+# bare `name=value` strings (such as the item after `--conf` or an env-style
+# entry). Callers strip trailing whitespace with `rstrip()` before `.fullmatch`
+# so the greedy value capture stays linear-time.
+_FLAG_ASSIGNMENT_PATTERN = re.compile(
+    r"""
+    (
+      \s*                             # optional leading whitespace
+      (?:(?:--conf|-c)\s*=\s*|-{1,2}) # `--conf=`, `-c=`, or `-`/`--` flag
+      ([A-Za-z_][\w.-]*)              # flag or config key name
+      \s*=\s*                         # assignment operator
+    )
+    (.*)                              # value (trailing whitespace stripped)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+_BARE_ASSIGNMENT_PATTERN = re.compile(
+    r"""
+    (
+      \s*                             # optional leading whitespace
+      ([A-Za-z_][\w.-]*)              # setting or environment variable name
+      \s*=\s*                         # assignment operator
+    )
+    (.*)                              # value (trailing whitespace stripped)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+_EXTRA_PAIR_PATTERN = re.compile(r"[;&\s][A-Za-z_][\w.-]*\s*=")
+_ASSIGNMENT_DELIM_PATTERN = re.compile(r"[;&\s]")
+# `spark-submit` treats `-c` as `--conf`. Kept fail-closed: an invocation such
+# as `bash -c "PASSWORD=x ./run.sh"` also loses the tail after `PASSWORD=`,
+# matching the fail-closed tradeoff on `follows_sensitive_flag`.
+_CONF_FLAGS = frozenset(("--conf", "-c"))
+_PAIR_NAME_KEYS = frozenset(("name", "key"))
+_PAIR_VALUE_KEYS = frozenset(("default", "value"))
+# A command-line flag whose value is the next item of a parameter list.
+_FLAG_PATTERN = re.compile(r"--?[A-Za-z][\w.-]*")
+_QUOTED_OR_ESCAPED_VALUE = r"""
+  (?P<eq>\\["'])(?P<eqv>.*?)(?P=eq)   # backslash-escaped `\"...\"` or `\'...\'`
+  | "(?P<dq>(?:\\.|[^"\\])*)"         # double-quoted string with escapes
+  | '(?P<sq>(?:\\.|[^'\\])*)'         # single-quoted string with escapes
+"""
+# JVM `-Dkey=value` system properties (e.g. in `extraJavaOptions` or Spark
+# parameters), including right after `=` (such as
+# `spark.driver.extraJavaOptions=-D...`).
+_JAVA_PROP_PATTERN = re.compile(
+    rf"""
+    (?<![A-Za-z0-9._-])               # do not start mid-identifier or flag
+    (?P<prefix>-D(?P<key>[A-Za-z_][\w.-]*)=)
+    (?:
+      {_QUOTED_OR_ESCAPED_VALUE}
+      | (?P<uv>[^\s"']+)              # unquoted JVM property value
+    )
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+# Inline `key=value` pairs inside larger strings. Keys are matched first and
+# values are consumed only when the key is sensitive, so a non-sensitive outer
+# assignment (such as `cmd="token=..."` or `--url=password=...`) never hides a
+# nested credential.
+_INLINE_KEY_PATTERN = re.compile(
+    r"""
+    (?<![\w.-])-*                     # start of token (linear); allow `--`
+    (?P<key>[A-Za-z0-9_][\w.-]*)      # parameter or config key
+    \s*=\s*                           # assignment operator
+    """,
+    re.VERBOSE,
+)
+_INLINE_VALUE_PATTERN = re.compile(
+    rf"""
+    {_QUOTED_OR_ESCAPED_VALUE}
+    | (?P<uv>[^;&"'\s]+)              # unquoted value up to delimiter
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+# Fallback suffixes for unseparated inline compounds (e.g. `dbpassword=`,
+# `DBPASSWORD=`) not split by `_normalize_key`. `sig` requires a separator or
+# camelCase boundary so unrelated suffixes like `dsig=` stay intact. Note:
+# quoted SQL literals such as `WHERE sig='A'` are also redacted.
+_INLINE_SENSITIVE_FALLBACK_PATTERN = re.compile(
+    r"""
+    (?:
+      (?i:password|pwd|accountkey|sharedaccesskey|sharedaccesssignature|
+          secret|token)
+      | (?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))(?i:sig)
+    )\Z
+    """,
+    re.VERBOSE,
+)
+# `scheme://user:secret@` anywhere in a token. Anchoring to the start of a
+# `[a-z0-9+.-]+` run via the negative lookbehind keeps scanning linear while
+# still matching prefixed URIs like `-https://...` or `foo_https://...`. As in
+# `lineage`, a colon is required (keeping `abfss://container@account`), `@` is
+# allowed in usernames (e.g. Azure DB `user@server:pass@host`), `[` and
+# authority/list delimiters (`?`, `#`, `,`) are excluded (keeping IPv6 literals
+# and pathless URLs with colons before an email), and numeric `host:port` is
+# kept before common URL delimiters (inherent RFC 3986 ambiguity: a raw
+# password starting with digits followed immediately by one of those delimiters
+# is skipped).
+_URI_TOKEN_PATTERN = re.compile(r"""[^\s"'`]+""")
+_URI_USERINFO_PATTERN = re.compile(
+    rf"""(?i)
+    (?<![a-z0-9+.-])                  # anchor at start of scheme run (linear)
+    (
+      [0-9+.-]*[a-z][a-z0-9+.-]*://   # scheme, allowing `-https://` prefix
+      (?:
+        {_SECRET_REFERENCE}           # secret reference used as username
+        | [^/:\s\[\]"'`;?#,]*         # literal username (allows `@`)
+      ):
+    )
+    (?!\d+(?:[/?#;,"'&)\]\}}]|$))     # keep numeric `host:port`
+    (
+      (?:{_SECRET_REFERENCE}[^@\s"'`]*|[^@\s"'`]+)
+      (?:@[^@/\s"'`,;?#]*)*           # allow unencoded `@` inside authority
+    )@
+    """,
+    re.VERBOSE,
 )
 _REDACTED = "<REDACTED_SECRET>"
+
+
+class _StringContext(enum.Enum):
+  """Where a string sits, controlling bare `name=value` splitting."""
+
+  STANDALONE = enum.auto()
+  LIST_ITEM = enum.auto()
+  CONF_VALUE = enum.auto()
 
 
 def _normalize_key(key: Any) -> str:
@@ -80,20 +217,22 @@ def _is_sensitive_key(key: Any) -> bool:
   normalized = _normalize_key(key)
   return bool(
       _SENSITIVE_KEY_SUFFIX_PATTERN.search(normalized)
-      or _SENSITIVE_KEY_PREFIX_PATTERN.match(normalized)
+      or _SENSITIVE_AZURE_KEY_PATTERN.match(normalized)
   )
 
 
 def _is_secret_reference(value: Any) -> bool:
-  """Reports whether a value is a Databricks `{{secrets/...}}` reference."""
-  return isinstance(value, str) and value.strip().startswith(
-      _SECRET_REFERENCE_PREFIX
+  """Reports whether a value is one Databricks `{{secrets/...}}` reference."""
+  return isinstance(value, str) and bool(
+      _SECRET_REFERENCE_PATTERN.fullmatch(value.strip())
   )
 
 
 def redact_secrets(payload: Any) -> Any:
   """Recursively scrubs plaintext secret values from job definitions.
 
+  Replaces values under credential keys, credential `name=value` pairs and
+  command-line flags, `user:password@` in URLs, and Databricks tokens.
   Databricks secret references (e.g. `{{secrets/scope/key}}`) are preserved so
   downstream migration skills know which secret scope to map. Keys that merely
   point at a secret rather than holding one (`secret_scope`, `credential_name`)
@@ -106,31 +245,175 @@ def redact_secrets(payload: Any) -> Any:
     A copy of `payload` with credential-bearing values replaced.
   """
   if isinstance(payload, dict):
+    has_sensitive_name = any(
+        _is_sensitive_key(payload[name_key])
+        for name_key in _PAIR_NAME_KEYS
+        if name_key in payload
+    )
     redacted: dict[str, Any] = {}
     for k, v in payload.items():
       if _is_secret_reference(v):
         redacted[k] = v
-      elif _is_sensitive_key(k):
+      elif _is_sensitive_key(k) or (
+          has_sensitive_name and k in _PAIR_VALUE_KEYS
+      ):
         # Applied regardless of the value's type: a list or mapping under a
         # credential key holds credentials too.
         redacted[k] = _REDACTED
-      elif isinstance(v, str):
-        redacted[k] = _INLINE_SECRET_PATTERN.sub(_redact_inline_match, v)
       else:
         redacted[k] = redact_secrets(v)
     return redacted
   if isinstance(payload, list):
-    return [redact_secrets(item) for item in payload]
+    redacted_items: list[Any] = []
+    follows_sensitive_flag = False
+    next_context = _StringContext.LIST_ITEM
+    for item in payload:
+      if follows_sensitive_flag and not _is_secret_reference(item):
+        redacted_items.append(_REDACTED)
+      elif isinstance(item, str):
+        redacted_items.append(_redact_string(item, context=next_context))
+      else:
+        redacted_items.append(redact_secrets(item))
+      # Intentionally fail-closed without CLI flag-arity metadata: skipping
+      # `--`-prefixed items or resetting after consumption would leak secrets
+      # like `["--password", "--my-secret"]` or
+      # `["--password", "--token", "secret"]`, at the cost of redacting the next
+      # token after a boolean flag such as `--use-token`.
+      follows_sensitive_flag = (
+          isinstance(item, str)
+          and bool(_FLAG_PATTERN.fullmatch(item))
+          and _is_sensitive_key(item)
+      )
+      next_context = (
+          _StringContext.CONF_VALUE
+          if isinstance(item, str) and item in _CONF_FLAGS
+          else _StringContext.LIST_ITEM
+      )
+    return redacted_items
   if isinstance(payload, str):
-    return _INLINE_SECRET_PATTERN.sub(_redact_inline_match, payload)
+    return _redact_string(payload)
   return payload
 
 
-def _redact_inline_match(match: re.Match[str]) -> str:
-  """Replaces the value half of an inline `key=value` credential pair."""
-  if match.group(2).startswith(_SECRET_REFERENCE_PREFIX):
+def _redact_assignment(value: str, context: _StringContext) -> str | None:
+  """Redacts a single `name=value` string, or returns None if not applicable."""
+  stripped = value.rstrip()
+  trailing = value[len(stripped) :]
+  if (
+      context is not _StringContext.STANDALONE
+      and not stripped.lstrip().startswith("-D")
+  ):
+    match = _FLAG_ASSIGNMENT_PATTERN.fullmatch(stripped)
+    if match:
+      prefix, key, rhs = match.groups()
+      if _is_secret_reference(rhs):
+        return value
+      return (
+          f"{prefix}{_REDACTED}{trailing}"
+          if rhs and _is_sensitive_key(key)
+          else None
+      )
+  match = _BARE_ASSIGNMENT_PATTERN.fullmatch(stripped)
+  if not match:
+    return None
+  prefix, key, rhs = match.groups()
+  if not rhs:
+    return None
+  if context is _StringContext.STANDALONE:
+    if _ASSIGNMENT_DELIM_PATTERN.search(rhs):
+      return None
+  elif context is _StringContext.LIST_ITEM:
+    quoted = rhs[0] == rhs[-1] and rhs[0] in ("'", '"')
+    if not quoted and (
+        " " in rhs or "\t" in rhs or _EXTRA_PAIR_PATTERN.search(rhs)
+    ):
+      return None
+  if _is_secret_reference(rhs):
+    return value
+  if _is_sensitive_key(key):
+    return f"{prefix}{_REDACTED}{trailing}"
+  return None
+
+
+def _replace_uri_password(match: re.Match[str]) -> str:
+  """Replaces the password half of a URI unless it is one secret reference."""
+  if _is_secret_reference(match.group(2)):
     return match.group(0)
-  return f"{match.group(1)}{_REDACTED}"
+  return f"{match.group(1)}{_REDACTED}@"
+
+
+def _scrub_uri_token(token_match: re.Match[str]) -> str:
+  """Scrubs userinfo up to the last `@` of one whitespace-free token."""
+  token = token_match.group(0)
+  head, at, tail = token.rpartition("@")
+  # NOMUTANTS(LCR): Fast-path; _URI_USERINFO_PATTERN needs "://" before "@".
+  if not at or "://" not in head:
+    return token
+  return _URI_USERINFO_PATTERN.sub(_replace_uri_password, head + at) + tail
+
+
+def _redact_value_match(match: re.Match[str], prefix: str = "") -> str:
+  """Replaces a quoted, escaped-quoted, or unquoted value capture group."""
+  for quote, name in (
+      ('"', "dq"),
+      ("'", "sq"),
+      (match.group("eq"), "eqv"),
+      ("", "uv"),
+  ):
+    raw = match.group(name)
+    if raw and not _is_secret_reference(raw):
+      return f"{prefix}{quote}{_REDACTED}{quote}"
+  return match.group(0)
+
+
+def _redact_java_prop(match: re.Match[str]) -> str:
+  """Replaces the value of a sensitive `-Dkey=value` JVM property."""
+  if not _is_sensitive_key(match.group("key")):
+    return match.group(0)
+  return _redact_value_match(match, prefix=match.group("prefix"))
+
+
+def _redact_inline_secrets(value: str) -> str:
+  """Redacts sensitive `key=value` pairs embedded inside a larger string."""
+  # NOMUTANTS(LCR): Fast-path; _INLINE_KEY_PATTERN requires "=".
+  if "=" not in value:
+    return value
+  parts: list[str] = []
+  cursor = 0
+  for key_match in _INLINE_KEY_PATTERN.finditer(value):
+    if key_match.start() < cursor:
+      continue
+    key = key_match.group("key")
+    if not _is_sensitive_key(
+        key
+    ) and not _INLINE_SENSITIVE_FALLBACK_PATTERN.search(key):
+      continue
+    val_match = _INLINE_VALUE_PATTERN.match(value, key_match.end())
+    if val_match is None:
+      continue
+    parts.append(value[cursor : key_match.end()])
+    parts.append(_redact_value_match(val_match))
+    cursor = val_match.end()
+  return "".join(parts) + value[cursor:]
+
+
+def _redact_string(
+    value: str, *, context: _StringContext = _StringContext.STANDALONE
+) -> str:
+  """Replaces the credentials written inside a string."""
+  if _is_secret_reference(value):
+    return value
+  assigned = _redact_assignment(value, context)
+  if assigned:
+    return assigned
+  # URI userinfo runs before inline `key=value` so passwords containing `pwd=`
+  # do not eat `@host:port/db` (safe because `;` terminates numeric ports).
+  # NOMUTANTS(LCR): Fast-path; _scrub_uri_token leaves other text unchanged.
+  if "@" in value and "://" in value:
+    value = _URI_TOKEN_PATTERN.sub(_scrub_uri_token, value)
+  value = _JAVA_PROP_PATTERN.sub(_redact_java_prop, value)
+  value = _redact_inline_secrets(value)
+  return console_lib.DATABRICKS_TOKEN_PATTERN.sub(_REDACTED, value)
 
 
 @dataclasses.dataclass

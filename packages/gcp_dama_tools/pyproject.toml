@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gcp-dama-tools"
-version = "0.1.0"
+version = "0.1.1"
 authors = [
     { name = "Google LLC" },
 ]
@@ -45,7 +45,7 @@ dependencies = [
     "absl-py>=1.0.0,<3",
     "databricks-sdk>=0.20.0,<1.0",
     # First-party: gcp-dama-generate-dag-skeleton redacts with its rules.
-    "dbx-dumper>=0.1.5,<0.2.0",
+    "dbx-dumper>=0.1.6,<0.2.0",
     "immutabledict>=2.0.0,<5",
     "pydantic>=2.0.0,<3",
     "pyyaml>=6.0,<7",

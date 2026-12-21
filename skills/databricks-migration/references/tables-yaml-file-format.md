@@ -32,16 +32,13 @@ following ways:
     the same Cloud Storage bucket as the input SQL files.
 *   If you are performing a batch SQL translation, place the configuration YAML
     in the same Cloud Storage bucket as the input SQL files.
-*   If you are using the
-    [batch translation Python client](https://github.com/google/dwh-migration-tools/tree/main/client#readme),
-    place the configuration YAML file in the local translation input folder.
 
 Note: For API-based translations, we recommend using the BigQuery Migration API
-instead of the batch SQL translation API or client.
+instead of the batch SQL translation API.
 
-The interactive SQL translator, BigQuery Migration API, the batch SQL
-translator, and the batch translation Python client supports the use of multiple
-configuration YAML files in a single translation job. See
+The interactive SQL translator, BigQuery Migration API, and batch SQL translator
+support the use of multiple configuration YAML files in a single translation
+job. See
 [Applying multiple YAML configurations](https://cloud.google.com/bigquery/docs/config-yaml-translation#yaml_multiple)
 for more information.
 

@@ -210,12 +210,14 @@ Follow steps below for creating any infrastructure setup.
 -   Unless table is created as part of a pipeline, migrate it by writing its DDL
     file to `gcp/ddl/<dataset>/<table>.sql` as `CREATE TABLE IF NOT EXISTS` with
     the same schema and name, qualified as `<dataset>.<table>` only (no project)
-    so that the same file works in every environment, and applying that file.
-    Run this only in the development environment (`development: true` and not
-    `reference: true`); every other environment is read-only for the agent and
-    changes only through the customer's CI/CD (see
-    `gcp-da-migration/references/environments.md`). For the other environments,
-    hand the file over for CI/CD.
+    so that the same file works in every environment, and applying that file
+    with `gcp-dama-tablemap apply-ddl --ddl-file gcp/ddl/<dataset>/<table>.sql`
+    (never `bq query`), following **Applying DDL files** in
+    `gcp-da-migration/references/migration_process.md` §4. Run this only in the
+    development environment (`development: true` and not `reference: true`);
+    every other environment is read-only for the agent and changes only through
+    the customer's CI/CD (see `gcp-da-migration/references/environments.md`).
+    For the other environments, hand the file over for CI/CD.
 -   **Table labels**: if
     `gcp-dama-tablemap get <source_fqn> --technology databricks` (the full
     command is in the `gcp-am-map-tables` skill) returns `labels`, create the

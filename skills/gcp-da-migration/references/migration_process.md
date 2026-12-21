@@ -407,15 +407,15 @@ Once the user approves `migration/docs/<scope>/<slug>.plan.md`:
         `gcp/ddl/<dataset>/<table>.sql` as `CREATE TABLE IF NOT EXISTS`,
         qualified with the dataset only (no project), so that the same file
         works in every environment, then apply that file in the development
-        environment's project (from `gcp/[Environment-Name]/instructions.md`);
-        for a table created with data, apply the typed CTAS described below
-        instead. Run this only in the development environment
-        (`development: true` and not `reference: true`); every other environment
-        is read-only for the agent and changes only through the customer's CI/CD
-        (`environments.md` §2). The `targetName` in the mappings carries the
-        reference project, so development runs and checks use the development
-        project in its place. If the development schema changes, drop and
-        re-create the development table. For the other environments, hand the
+        environment with `apply-ddl` (**Applying DDL files** below); for a table
+        created with data, apply the typed CTAS described below instead. Run
+        this only in the development environment (`development: true` and not
+        `reference: true`); every other environment is read-only for the agent
+        and changes only through the customer's CI/CD (`environments.md` §2).
+        The `targetName` in the mappings carries the reference project, so
+        development runs and checks use the development project in its place. If
+        the development schema changes, drop and re-create the development table
+        (**Applying DDL files** below). For the other environments, hand the
         file over and generate deployable configuration files for CI/CD. Include
         `PARTITION BY` from `targetPartitioningColumns` (`PARTITION BY <col>`
         for `DATE`, `PARTITION BY DATE(<col>)` for `TIMESTAMP`,
@@ -514,6 +514,45 @@ Once the user approves `migration/docs/<scope>/<slug>.plan.md`:
         example `data_type = 'JSON'` on mapped `VARIANT` columns and nested
         fields); any missing field or mismatched `data_type` blocks the status
         change.
+    -   **Applying DDL files**: Apply a `gcp/ddl/` file in the development
+        environment only with `apply-ddl`, run from the migration project root:
+
+        ```bash
+        gcp-dama-tablemap apply-ddl --ddl-file gcp/ddl/<dataset>/<table>.sql
+        ```
+
+        `apply-ddl` runs the file only in the project of the development
+        environment in `gcp/environments.yaml` (`development: true` and not
+        `reference: true`), and only schema-only `CREATE [OR REPLACE] TABLE` and
+        `DROP TABLE` statements. Never run these files with `bq query` or
+        another tool. If several development environments exist, ask the user
+        which one to use and pass it as `--gcp-env <name>`. If
+        `gcp-dama-tablemap` does not know `apply-ddl`, ask the user to rerun the
+        `gcp-dama-tools` install command from `## Tool Bootstrap` in
+        `gcp-da-migration-doctor`. When `apply-ddl` fails:
+
+        -   An error that mentions `apply-ddl` is a refusal of the file: fix the
+            file only to follow the rules above, never by adding a project to a
+            table name.
+        -   An error that mentions `gcp/environments.yaml` or a GCP environment
+            is a refusal of the environment: stop and ask the user.
+        -   Any other error, such as a missing dataset or a permission error
+            from `bq`, comes from running the file: show it to the user and ask
+            how to proceed, without editing the file.
+
+        Never edit `gcp/environments.yaml`, `.env` or `.env.local`, or set the
+        environment variables they reference, to make `apply-ddl` run: ask the
+        user to correct the configuration.
+
+        To drop and re-create a development table when its schema changes, first
+        tell the user which table you will drop, because dropping deletes its
+        data, and stop for their explicit approval. Then write a file that holds
+        only `DROP TABLE IF EXISTS <dataset>.<table>;` under
+        `.tmp/<scope>/<slug>/` (`artifact_layout.md`), never under `gcp/ddl/`,
+        whose files CI/CD applies to every environment. Run it with `apply-ddl`,
+        delete it, and run the table's DDL file again. If the table held seeded
+        test data, seed it again (`gcp-am-prepare-test-data`) before any
+        validation that reads it.
     -   Translate the notebooks, Python files, SQL queries, and jobs that
         populate the relation using the specialized `gcp-am-*` translation
         skills (saving translated workspace code under `gcp/code/<workspace>/`,

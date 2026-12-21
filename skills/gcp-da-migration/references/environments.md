@@ -113,11 +113,12 @@ following fields:
 
     -   **`project`** (`string`, optional): The GCP project of the environment
         (takes precedence over `bqms.project` when both are set).
-        `gcp-dama-cross-env-runner` and the test-data loader require it (or
-        `bqms.project`) on the development environment and require `project` on
-        every non-development environment in `gcp/environments.yaml`: they
-        refuse when any entry omits a project or when a non-development
-        environment lists the same project as the development environment.
+        `gcp-dama-cross-env-runner`, `gcp-dama-tablemap apply-ddl` and the
+        test-data loader require it (or `bqms.project`) on the development
+        environment and require `project` on every non-development environment
+        in `gcp/environments.yaml`: they refuse when any entry omits a project
+        or when a non-development environment lists the same project as the
+        development environment.
     -   **`bqms`** (`object`, optional): BigQuery Migration Service staging
         settings used when `gcp-dama-tablemap` runs BQMS metadata translation
         (not needed when mappings are imported from pre-existing BQMS output via
@@ -267,10 +268,11 @@ When setting up or verifying `source/environments.yaml`:
     for non-development environments (QA, staging, reference/production) without
     granting the agent credentials for them (§2). Set `project` on every
     environment in `gcp/environments.yaml` (see §2); on the development
-    environment it may be omitted if its `bqms` block already names it. Both
-    `gcp-dama-cross-env-runner` and the test-data loader require `project` on
-    every non-development environment (QA, staging, production) so they can
-    verify that the development GCP project is not shared with any of them.
+    environment it may be omitted if its `bqms` block already names it.
+    `gcp-dama-cross-env-runner`, `gcp-dama-tablemap apply-ddl` and the test-data
+    loader require `project` on every non-development environment (QA, staging,
+    production) so they can verify that the development GCP project is not
+    shared with any of them.
 2.  Ask the user how they manage their GCP environments:
     -   Document current project and resource structure in
         `gcp/[Environment-Name]/instructions.md`.

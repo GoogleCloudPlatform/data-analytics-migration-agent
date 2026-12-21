@@ -417,8 +417,11 @@ run validate migration/validation-config-bronze.yaml
     and `destinations.bigquery.dataset` for mapped tables, always verify the
     resolved table targets in the `--dry-run` load plan before requesting
     approval, point `destinations` at test schemas and datasets for unmapped
-    tables, and apply `gcp/ddl/` before seeding when BigQuery tables must use
-    their DDL schemas rather than Parquet-inferred types.
+    tables, and apply the `gcp/ddl/` files with `gcp-dama-tablemap apply-ddl`
+    (never `bq query`; see **Applying DDL files** in
+    `gcp-da-migration/references/migration_process.md` §4) before seeding when
+    BigQuery tables must use their DDL schemas rather than Parquet-inferred
+    types.
 -   Without `--dry-run` or `--yes`, the loader prints the plan and exits with
     "Not loading without approval: …"; nothing is written. `--dry-run` wins if
     both are passed.

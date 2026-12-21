@@ -137,24 +137,28 @@ We do **not** migrate raw production data directly.
         range bounds or clustering fallback, and clustering order). Qualify the
         table as `<dataset>.<table>` only, without a project, so that the same
         file works in every environment.
-    *   Apply that file in the development environment's project, taking the
-        project from `gcp/[Environment-Name]/instructions.md`:
+    *   Apply that file in the development environment with `apply-ddl`, run
+        from the migration project root:
 
         ```bash
-        bq query --project_id=<development-project> --use_legacy_sql=false \
-          < gcp/ddl/<dataset>/<table>.sql
+        gcp-dama-tablemap apply-ddl --ddl-file gcp/ddl/<dataset>/<table>.sql
         ```
 
-        Run this only in the development environment
-        (`gcp-da-migration/references/environments.md` §2); the other
-        environments get these DDL files through CI/CD (item 4). The mapped
+        Never run these files with `bq query` or another tool. Follow **Applying
+        DDL files** in `../gcp-da-migration/references/migration_process.md` §4
+        for what `apply-ddl` accepts, how to handle its errors, and how to drop
+        and re-create a development table when its schema changes. If you drop a
+        seeded Bronze table, seed it again (item 2) before baseline validation
+        (item 3).
+
+        The other environments get these DDL files through CI/CD (item 4 and
+        `gcp-da-migration/references/environments.md` §2). The mapped
         `targetName` carries the reference project, because the mappings are
         compiled from the reference environment, so use only its dataset and
         table parts. Later development runs and checks do the same: the table
         mappings in Step 6, the DAG run in Step 8.B.4, the validation config in
         Step 9.B.2 and `bq show` in Step 9.B.5 use the development project in
-        place of the `targetName` project. If the development schema changes,
-        drop and re-create the development table.
+        place of the `targetName` project.
 2.  **Test Environments Provisioning (Synthetic Seeding)**:
 
     *   Do not use pre-existing database tables or standard sample datasets

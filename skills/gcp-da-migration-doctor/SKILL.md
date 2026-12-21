@@ -197,7 +197,7 @@ compatibility report for the user to run, or wait for explicit user
 confirmation:
 
 ```bash
-uv tool install --force "gcp-dama-tools[cli,lineage]>=0.1.0,<0.2"
+uv tool install --force "gcp-dama-tools[cli,lineage]>=0.1.1,<0.2"
 uv tool install --force "dbx-dumper>=0.1.5,<0.2"
 uv tool install --force "gcp-spark-utils[cli]>=0.1.12,<0.2"
 ```

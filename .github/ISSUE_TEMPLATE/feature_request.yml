@@ -22,7 +22,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping us improve Data Cloud Agentic Migrations! 🙏 Please provide clear context for your feature request across our Agent Skills or Python packages (`gcp-spark-utils`, `gcp-dama-tools`, `dbx-dumper`).
+        Thanks for helping us improve the Google Cloud Data Analytics Migration Agent! 🙏 Please provide clear context for your feature request across our Agent Skills or Python packages (`gcp-spark-utils`, `gcp-dama-tools`, `dbx-dumper`).
 
   - id: preamble
     type: checkboxes
@@ -40,7 +40,7 @@ body:
     id: component
     attributes:
       label: Affected Area
-      description: Which part of Data Cloud Agentic Migrations does this feature request apply to?
+      description: Which part of the Google Cloud Data Analytics Migration Agent does this feature request apply to?
       options:
         - Agent Skills (skills/)
         - gcp-spark-utils

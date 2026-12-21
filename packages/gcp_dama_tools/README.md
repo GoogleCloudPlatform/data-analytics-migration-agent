@@ -6,9 +6,11 @@ supported public interface; Python module APIs are internal while the package is
 in `0.x`.
 
 This package is licensed under the Apache License, Version 2.0 (see `LICENSE`);
-see the [Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md) for support channels and eligibility. Some CLIs call the
-Databricks SDK against your own Databricks account. The SDK and Databricks
-services are separate third-party offerings, subject to their own terms.
+see the
+[Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md)
+for support channels and eligibility. Some CLIs call the Databricks SDK against
+your own Databricks account. The SDK and Databricks services are separate
+third-party offerings, subject to their own terms.
 
 ## Variable Resolution (`variables.py`)
 

@@ -4,9 +4,8 @@
 
 The Google Cloud Data Analytics Migration Agent plugin is an open-source
 collection of Agent Skills and companion Python packages that accelerate
-Databricks-to-Google Cloud migrations across BigQuery, BigQuery Migration
-Service, Managed Service for Apache Spark (Dataproc), Cloud Composer, and
-Lakehouse Catalog.
+Databricks-to-Google Cloud migrations across BigQuery, Managed Service for
+Apache Spark, Cloud Composer, and Lakehouse Runtime Catalog.
 
 Describe a migration step in plain language inside your coding agent to discover
 source catalog metadata and lineage, map schemas and storage paths, translate
@@ -127,20 +126,20 @@ This repository ships **21** modular Agent Skills under `skills/<skill-name>/`:
 
 | Skill | Directory | Description |
 | :-- | :-- | :-- |
-| `databricks-migration` | `skills/databricks-migration/` | Guides Databricks-to-GCP discovery, lineage extraction, and account/workspace metadata collection. |
+| `databricks-migration` | `skills/databricks-migration/` | Guides Databricks-to-Google Cloud discovery, lineage extraction, and account/workspace metadata collection. |
 | `databricks-tools` | `skills/databricks-tools/` | Interacts with Databricks workspaces and CLI in development environments for notebooks, jobs, and SQL checks. |
 | `gcp-am-action-ledger` | `skills/gcp-am-action-ledger/` | Records and recalls migration decisions, state transitions, and audit history in the local Action Ledger. |
 | `gcp-am-deploy-dependencies-dataproc` | `skills/gcp-am-deploy-dependencies-dataproc/` | Packages and deploys `gcp-spark-utils` and Python runtime dependencies for Managed Service for Apache Spark batch jobs. |
 | `gcp-am-generate-spark-fs-mappings` | `skills/gcp-am-generate-spark-fs-mappings/` | Generates Spark filesystem mapping configurations (RouterFileSystem or Hadoop ViewFS) from `fs-mappings.json`. |
 | `gcp-am-map-proprietary-code-dbx` | `skills/gcp-am-map-proprietary-code-dbx/` | Translates Databricks runtime APIs (`dbutils.*`), notebook magics (`%run`, `%sql`, `%fs`), and catalog statements. |
-| `gcp-am-map-tables` | `skills/gcp-am-map-tables/` | Compiles and resolves source-to-GCP table mappings (`tables.yaml`) via the Table Mapping CLI. |
+| `gcp-am-map-tables` | `skills/gcp-am-map-tables/` | Compiles and resolves source-to-Google Cloud table mappings (`tables.yaml`) via the Table Mapping CLI. |
 | `gcp-am-migrate-dbx-jupyter-notebook` | `skills/gcp-am-migrate-dbx-jupyter-notebook/` | Migrates individual Databricks Jupyter Notebooks (`.ipynb`) to Google Cloud–compatible workloads. |
 | `gcp-am-migrate-dbx-notebooks` | `skills/gcp-am-migrate-dbx-notebooks/` | Orchestrates batch migration of discovered Databricks notebooks and scripts from `workspace-objects.json`. |
 | `gcp-am-migrate-dbx-python-file` | `skills/gcp-am-migrate-dbx-python-file/` | Migrates individual Databricks Python scripts (`.py`) to Google Cloud–compatible PySpark workloads. |
 | `gcp-am-prepare-test-data` | `skills/gcp-am-prepare-test-data/` | Generates deterministic synthetic test datasets and seeds development environments for migration validation. |
 | `gcp-am-translate-dbx-jobs` | `skills/gcp-am-translate-dbx-jobs/` | Translates Databricks job definitions and task dependencies into Cloud Composer Apache Airflow DAGs. |
 | `gcp-am-translate-python-code-unit-dbx` | `skills/gcp-am-translate-python-code-unit-dbx/` | Translates individual PySpark code units, including Spark/Snowflake connectors, to Google Cloud PySpark. |
-| `gcp-am-translate-sql` | `skills/gcp-am-translate-sql/` | Translates Databricks/Spark SQL and Snowflake SQL queries to BigQuery GoogleSQL or Dataproc Spark SQL. |
+| `gcp-am-translate-sql` | `skills/gcp-am-translate-sql/` | Translates Databricks/Spark SQL and Snowflake SQL queries to BigQuery GoogleSQL or Spark SQL. |
 | `gcp-am-transpile-dbx-to-bq` | `skills/gcp-am-transpile-dbx-to-bq/` | Converts Databricks PySpark notebooks, scripts, and Spark SQL pipelines into BigQuery SQL and dbt models. |
 | `gcp-bqms-validation` | `skills/gcp-bqms-validation/` | Validates migrated BigQuery and BigLake tables against Databricks or Snowflake source tables using BQMS Validation. |
 | `gcp-da-composer` | `skills/gcp-da-composer/` | Configures, deploys, and smoke-tests Apache Airflow DAGs and notebook tasks on Cloud Composer. |
@@ -250,7 +249,7 @@ floating versions from public registries at runtime:
 -   **Delta Lake Spark packages (`io.delta:delta-spark_*`)**:
     `spark.jars.packages` downloads JARs from Maven Central at job startup
     without checksum verification. Pre-stage verified JARs in Cloud Storage, use
-    a custom Dataproc container image, or configure an internal Maven mirror
+    a custom Spark container image, or configure an internal Maven mirror
     instead; see `skills/gcp-da-hosted-spark/SKILL.md`.
 -   **RouterFileSystem JAR (`io.lakefs.routerfs.RouterFileSystem`)**: Generated
     Spark configurations need this third-party JAR for scheme-qualified source
@@ -281,9 +280,9 @@ The client-side skills, scripts, and Python packages in this repository are
 licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the
 full license text.
 
-Use of Google Cloud services orchestrated by these tools—including BigQuery,
-BigQuery Migration Service, Managed Service for Apache Spark (Dataproc), Cloud
-Composer, Lakehouse Catalog, Cloud Storage, and Secret Manager—is governed by
-the [Google Cloud Terms of Service](https://cloud.google.com/terms) and the
+Use of Google Cloud services orchestrated by these tools (including BigQuery,
+BigQuery Migration Service, Managed Service for Apache Spark, Cloud Composer,
+Lakehouse Runtime Catalog, Cloud Storage, and Secret Manager) is governed by the
+[Google Cloud Terms of Service](https://cloud.google.com/terms) and the
 applicable
 [Service Specific Terms](https://cloud.google.com/terms/service-terms).

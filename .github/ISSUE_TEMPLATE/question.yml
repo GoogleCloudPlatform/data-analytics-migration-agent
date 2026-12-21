@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: 💬 Question
-description: Questions on how Data Cloud Agentic Migrations skills or packages work?
+description: Questions on how Google Cloud Data Analytics Migration Agent skills or packages work?
 title: "<brief summary of the question>"
 labels: ["type: question"]
 

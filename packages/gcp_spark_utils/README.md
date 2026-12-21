@@ -186,7 +186,9 @@ as JVM logs or subprocesses) aren't masked.
     `sys.path`.
 
 This package is licensed under the Apache License, Version 2.0 (see `LICENSE`);
-see the [Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md) for support channels and eligibility.
+see the
+[Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md)
+for support channels and eligibility.
 
 See
 [BigQuery Migration Service documentation](https://cloud.google.com/bigquery/docs/migration-intro)

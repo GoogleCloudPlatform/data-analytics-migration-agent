@@ -9,9 +9,11 @@ handed to a customer to run inside their own environment against their own
 credentials. Nothing is uploaded anywhere; the output is a local directory.
 
 This package is licensed under the Apache License, Version 2.0 (see `LICENSE`);
-see the [Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md) for support channels and eligibility. It uses the Databricks SDK
-against your own Databricks account. The SDK and Databricks services are
-separate third-party offerings, subject to their own terms.
+see the
+[Support Policy](https://github.com/GoogleCloudPlatform/data-analytics-migration-agent/blob/main/SUPPORT.md)
+for support channels and eligibility. It uses the Databricks SDK against your
+own Databricks account. The SDK and Databricks services are separate third-party
+offerings, subject to their own terms.
 
 ## Install
 

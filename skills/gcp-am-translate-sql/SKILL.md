@@ -196,13 +196,19 @@ This skill should be executed by the calling agent or a specialized subagent.
         is never passed through unchanged, and an expression the skill cannot
         translate safely is flagged `-- MANUAL REVIEW:`.
 
-    DDL table tags and labels (prefix `ddl_`):
+    DDL tags, labels and column descriptions (prefix `ddl_`):
 
-    *   `SET TAGS` or `UNSET TAGS` (table tags), or a `CREATE TABLE` /
-        `CREATE OR REPLACE TABLE` whose `gcp-dama-tablemap get` output has
-        `labels`: read `references/sql_patterns/ddl_tags.md`
-        (PAT-DBX-BQ-DDL-004). BigQuery drops the labels of a table that
-        `CREATE OR REPLACE TABLE` recreates without them.
+    *   `SET TAGS`, `UNSET TAGS`, `SET TAG ON` or `UNSET TAG ON` (on a table or
+        a column), a `CREATE TABLE` / `CREATE OR REPLACE TABLE` statement on a
+        table whose `gcp-dama-tablemap get` output has `labels` or
+        `columns[].description` (a column comment alone is enough), or a comment
+        change on a column with `columns[].sourceTags`
+        (`ALTER TABLE ... {ALTER | CHANGE} [COLUMN] ... COMMENT`,
+        `COMMENT ON COLUMN` or `COMMENT ON TABLE ... COLUMN (...)`): read
+        `references/sql_patterns/ddl_tags.md` (PAT-DBX-BQ-DDL-004). Column tags
+        become BigQuery column descriptions (never labels), governed column tags
+        are not migrated, and BigQuery drops the labels and column descriptions
+        of a table that `CREATE OR REPLACE TABLE` recreates without them.
 
     DDL and SQL semi-structured types (prefix `ddl_`):
 

@@ -91,7 +91,9 @@ Preserve all column-level modifiers on `VARIANT` columns:
 
 -   `NOT NULL` (see `ddl_not_null_constraint.md`, `PAT-DBX-BQ-DDL-001`)
 -   `DEFAULT <expr>` (see `ddl_default_value.md`, `PAT-DBX-BQ-DDL-003`)
--   `COMMENT '<text>'` -> `OPTIONS(description='<text>')`
+-   `COMMENT '<text>'` -> `OPTIONS(description='<text>')`, or the column's
+    `columns[].description` when `gcp-dama-tablemap get` returns one (see
+    `ddl_tags.md`, `PAT-DBX-BQ-DDL-004`)
 
 ```sql
 -- Databricks:

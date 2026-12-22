@@ -415,6 +415,20 @@ Populate `models/<layer>/schema.yml` with descriptions extracted from:
     to `not_null`, `unique`, `accepted_values`, or
     `dbt_utils.expression_is_true`.
 
+When `gcp-dama-tablemap get` returns `columns[].description` for a column, copy
+its value unchanged into that column's `description` instead of a description
+from the other sources. Copy the value that YAML reads, not the printed text
+(for example, the printed `"Caf\xE9"` is `Café`). It already holds the
+Databricks column comment followed by the column's non-governed tags
+(`<comment> | Tags: <tag>=<value>, ...`) within BigQuery's 1,024-character
+limit, so do not shorten or reword it. dbt renders descriptions with Jinja,
+which would run or drop the text inside `{{ }}`, `{% %}` and `{# #}`: if the
+description contains `{{`, `{%` or `{#`, write it as the Jinja string
+`{{ '<description>' }}`, with a backslash before every backslash and every
+single quote in it, so that dbt writes it unchanged. Then write the value as a
+double-quoted YAML string: put a backslash before every backslash and every
+double quote, and write each line break as `\n`.
+
 ## 6. Independent Subagent dbt Unit Test Generation (`<model>_test.yml`)
 
 dbt 1.8+ supports native `unit_tests:` blocks in YAML files that execute on

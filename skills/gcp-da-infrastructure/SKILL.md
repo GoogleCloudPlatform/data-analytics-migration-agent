@@ -223,6 +223,12 @@ Follow steps below for creating any infrastructure setup.
     command is in the `gcp-am-map-tables` skill) returns `labels`, create the
     table with them in `OPTIONS (labels = [...])`. This applies to both
     `CREATE TABLE` and `CREATE OR REPLACE TABLE`.
+-   **Column descriptions and metadata column tags**: declare every column that
+    has `columns[].description` in the same output with that description, as the
+    `gcp-am-translate-sql` skill's tags DDL pattern says (string-literal
+    escaping, `CREATE OR REPLACE TABLE`, and tables that already exist). It
+    carries the Databricks column comment and the column's non-governed tags,
+    because BigQuery has no column labels.
 
 ### Lakehouse Runtime Catalog
 

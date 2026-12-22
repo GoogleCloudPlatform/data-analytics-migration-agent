@@ -504,6 +504,18 @@ Once the user approves `migration/docs/<scope>/<slug>.plan.md`:
         `INFORMATION_SCHEMA.TABLE_OPTIONS` (`option_name = 'labels'`); a missing
         or different label blocks the status change. Rules: the
         `gcp-am-translate-sql` skill's table tags DDL pattern.
+    -   Declare every column that has `description` in the compiled payload with
+        that description in the DDL file and in every `CREATE TABLE` or
+        `CREATE OR REPLACE TABLE`, as the `gcp-am-translate-sql` skill's tags
+        DDL pattern says (string-literal escaping, `AS SELECT *`, and
+        development tables that already exist). The description carries the
+        Databricks column comment and the column's non-governed tags (BigQuery
+        has no column labels). Before marking the relation `MIGRATED`, verify
+        with `INFORMATION_SCHEMA.COLUMN_FIELD_PATHS`
+        (`field_path = column_name`; `INFORMATION_SCHEMA.COLUMNS` has no
+        description) that every top-level column with a compiled `description`
+        has exactly that description, or the last one that a translated script
+        wrote; a missing or different description blocks the status change.
     -   Declare every column and nested field with the exact `targetType` from
         the compiled payload (including precision/scale and `STRUCT`/`ARRAY`
         field types—for example `NUMERIC(p, s)`, `DATETIME` vs `TIMESTAMP`, and

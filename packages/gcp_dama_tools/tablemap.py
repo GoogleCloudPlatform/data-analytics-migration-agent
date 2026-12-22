@@ -101,6 +101,17 @@ _LABEL_PREFIX_LENGTH = _LABEL_MAX_LENGTH - 1 - _LABEL_HASH_LENGTH
 _MAX_LABELS_PER_TABLE = 64
 _LABEL_DISALLOWED_CHARS = re.compile(r"[^a-z0-9_-]+")
 _URI_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+# BigQuery allows at most 1,024 characters in a column description, counted in
+# UTF-16 code units (an emoji counts as two); a longer one keeps its first 1,021
+# units, followed by "...".
+_COLUMN_DESCRIPTION_MAX_LENGTH = 1024
+_COLUMN_DESCRIPTION_ELLIPSIS = "..."
+_COLUMN_TAGS_PREFIX = "Tags: "
+_COLUMN_COMMENT_TAGS_SEP = " | "
+# Comment line breaks other than "\n". BigQuery DDL and dbt YAML write every
+# line break as "\n" (YAML also reads NEL, U+2028 and U+2029 as line breaks),
+# so descriptions keep only "\n" and come back from BigQuery unchanged.
+_COMMENT_LINE_BREAKS = re.compile(r"\r\n?|[\x85\u2028\u2029]")
 
 
 def _clean_label_text(text: str) -> str:
@@ -150,6 +161,70 @@ def tags_to_labels(tags: Mapping[str, str | None] | None) -> dict[str, str]:
         f"{len(labels)} tags; BigQuery allows {_MAX_LABELS_PER_TABLE}."
     )
   return labels
+
+
+def _normalize_tags(raw_tags: object) -> dict[str, str]:
+  """Returns {tag_name: tag_value}, with '' for a tag without a value.
+
+  Tags that are not a mapping are ignored.
+
+  Args:
+    raw_tags: The `tags` of a table or column in tables-raw.jsonl.
+  """
+  if not isinstance(raw_tags, Mapping):
+    return {}
+  return {str(k): "" if v is None else str(v) for k, v in raw_tags.items()}
+
+
+def format_column_description(
+    comment: str | None, tags: Mapping[str, str | None] | None
+) -> tuple[str | None, bool]:
+  """Returns the BigQuery description of a column and whether it was cut.
+
+  BigQuery has no column labels, so the metadata tags of a column follow its
+  comment: `<comment> | Tags: k1=v1, k2`, or `Tags: k1=v1, k2` without a
+  comment. Tags are sorted by name, a tag without a value is written as its
+  name, and line breaks in values become spaces. Every line break in the
+  comment becomes a line feed. A description longer than BigQuery allows (1,024
+  UTF-16 code units, so an emoji counts as two) keeps its first 1,021 units,
+  followed by `...`.
+
+  Args:
+    comment: Comment of the column, or None.
+    tags: Metadata (non-governed) tags of the column, or None.
+
+  Returns:
+    The description (None without a comment and tags), and whether it was cut.
+  """
+  if isinstance(comment, str):
+    comment = _COMMENT_LINE_BREAKS.sub("\n", comment)
+  description = comment
+  if tags:
+    entries: list[str] = []
+    for tag_name in sorted(tags):
+      value = " ".join((tags[tag_name] or "").splitlines()).strip()
+      entries.append(f"{tag_name}={value}" if value else tag_name)
+    tags_text = _COLUMN_TAGS_PREFIX + ", ".join(entries)
+    clean_comment = comment.strip() if isinstance(comment, str) else ""
+    description = (
+        f"{clean_comment}{_COLUMN_COMMENT_TAGS_SEP}{tags_text}"
+        if clean_comment
+        else tags_text
+    )
+  if not isinstance(description, str):
+    return description, False
+  # The BigQuery API rejects a description over 1,024 UTF-16 code units.
+  # "surrogatepass" keeps a lone surrogate from the source instead of failing.
+  utf16 = description.encode("utf-16-le", "surrogatepass")
+  if len(utf16) <= 2 * _COLUMN_DESCRIPTION_MAX_LENGTH:
+    return description, False
+  kept_units = _COLUMN_DESCRIPTION_MAX_LENGTH - len(
+      _COLUMN_DESCRIPTION_ELLIPSIS
+  )
+  kept = utf16[: 2 * kept_units].decode("utf-16-le", "surrogatepass")
+  if kept and "\ud800" <= kept[-1] <= "\udbff":
+    kept = kept[:-1]  # The cut split a surrogate pair.
+  return kept + _COLUMN_DESCRIPTION_ELLIPSIS, True
 
 
 _MAX_BQ_CLUSTERING_COLUMNS = 4
@@ -489,7 +564,8 @@ class ColumnModel(pydantic.BaseModel):
     source_type: BQMS source type representation dictionary, or None.
     target_name: Transformed target column identifier in BigQuery.
     target_type: BQMS target type representation dictionary, or None.
-    description: Optional column documentation or comment.
+    description: BigQuery column description: the column comment followed by the
+      metadata tags of the column (see `format_column_description`).
     not_null: Flag indicating whether column has a NOT NULL constraint.
     source_default: Column DEFAULT expression as written in Databricks, or None.
     target_default: Column DEFAULT expression in BigQuery GoogleSQL, set only
@@ -497,6 +573,10 @@ class ColumnModel(pydantic.BaseModel):
     identity: Identity column specification, or None.
     generated: Generated column specification (`GENERATED ALWAYS AS (<expr>)`),
       or None.
+    source_comment: Databricks column comment, set only when the column also has
+      metadata tags (`description` then holds both and may be cut), or None.
+    source_tags: Metadata (non-governed) Databricks column tags that
+      `description` was built from, or None.
   """
 
   source_name: str = pydantic.Field(
@@ -528,6 +608,14 @@ class ColumnModel(pydantic.BaseModel):
   )
   identity: IdentityModel | None = pydantic.Field(default=None)
   generated: GeneratedModel | None = pydantic.Field(default=None)
+  source_comment: str | None = pydantic.Field(
+      default=None,
+      alias="sourceComment",
+  )
+  source_tags: dict[str, str] | None = pydantic.Field(
+      default=None,
+      alias="sourceTags",
+  )
 
   model_config = pydantic.ConfigDict(
       populate_by_name=True,
@@ -1018,7 +1106,22 @@ def _compile_column(
   else:
     target_type = None
 
-  col_desc = raw_column.get("comment") or raw_column.get("description")
+  comment = raw_column.get("comment") or raw_column.get("description")
+  source_tags = _normalize_tags(raw_column.get("tags"))
+  col_desc, col_desc_cut = format_column_description(comment, source_tags)
+  # Kept apart so that SQL translation never has to split `description`.
+  source_comment = None
+  if source_tags and isinstance(comment, str) and comment.strip():
+    source_comment = _COMMENT_LINE_BREAKS.sub("\n", comment).strip()
+  if col_desc_cut:
+    tags_note = "; sourceTags keeps every tag" if source_tags else ""
+    sys.stderr.write(
+        f"Warning: {table_context.get('database')}."
+        f"{table_context.get('schema')}.{table_context.get('relation')}."
+        f"{col_name}: column description cut to"
+        f" {_COLUMN_DESCRIPTION_MAX_LENGTH} characters, the BigQuery"
+        f" limit{tags_note}.\n"
+    )
 
   # Unity Catalog `type_json` carries what the flat column record lacks:
   # nested (STRUCT field) NOT NULL, the column DEFAULT expression
@@ -1061,6 +1164,8 @@ def _compile_column(
       target_default=target_default,
       identity=_extract_identity(uc_type_json),
       generated=_extract_generated_model(uc_type_json),
+      source_comment=source_comment,
+      source_tags=source_tags or None,
   )
 
 
@@ -1283,12 +1388,7 @@ def _compile_table_payload(
       )
   )
 
-  raw_tags = data.get("tags")
-  source_tags: dict[str, str] = (
-      {str(k): "" if v is None else str(v) for k, v in raw_tags.items()}
-      if isinstance(raw_tags, Mapping)
-      else {}
-  )
+  source_tags = _normalize_tags(data.get("tags"))
   try:
     labels = tags_to_labels(source_tags)
   except ValueError as e:

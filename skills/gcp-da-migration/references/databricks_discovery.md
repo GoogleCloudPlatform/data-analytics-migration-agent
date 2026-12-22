@@ -168,13 +168,16 @@ Include these operational notes in the handoff message:
     `USE CATALOG` on `system`, `USE SCHEMA` on `system.access`, and `SELECT` on
     `system.access.table_lineage`; without them, `jobs_lineage.json` is `{}` and
     `dbx-dump` reports a warning.
--   **Optional Unity Catalog table tags:** Because the tables listing API omits
-    tags, if table tags are needed, the administrator also runs
-    `gcp-dama-fetch-table-tags` on the admin host before the review. It needs
-    `gcp-dama-tools` and the `databricks` CLI, `--profile` must be a workspace
-    profile attached to that metastore (an Account Console profile fails), and
-    it submits SQL to `--warehouse_id` directly, starting a stopped warehouse,
-    so pass an already-`RUNNING` warehouse:
+-   **Optional Unity Catalog table and column tags:** Because the tables listing
+    API omits tags, if table or column tags are needed, the administrator also
+    runs `gcp-dama-fetch-table-tags` on the admin host before the review. It
+    needs `gcp-dama-tools` and the `databricks` CLI, `--profile` must be a
+    workspace profile attached to that metastore (an Account Console profile
+    fails), and it submits SQL to `--warehouse_id` directly, starting a stopped
+    warehouse, so pass an already-`RUNNING` warehouse. For column tags, the
+    profile must also read the governed tags (the Tag Policies API or `SELECT`
+    on `system.tags.governed_tags`); otherwise only table tags are written, with
+    a warning (details in Step 5):
 
     ```bash
     gcp-dama-fetch-table-tags \
@@ -257,7 +260,7 @@ When production notebooks, jobs, or schemas change after the initial handoff:
         definitions, but it keeps the `jobs/[job-id].json` files of deleted
         jobs: if jobs were deleted, clear each workspace's `jobs/` directory
         before re-running with `--jobs`.
-    3.  Re-run `gcp-dama-fetch-table-tags` if table tags are used.
+    3.  Re-run `gcp-dama-fetch-table-tags` if table or column tags are used.
     4.  Review the updated dump, then hand off the **complete**
         `<dump-dir>/[Account-ID]/` directory, never only the changed files or a
         partial scope.
@@ -470,17 +473,20 @@ Optional flags for `dbx-dump dump --metadata`:
     bundles). Then delete `lineage/` before Step 8, and the dropped namespaces
     in `mappings/databricks/` before Step 6, as in Step 1A.3.
 
-**Enrich Unity Catalog `tables-raw.jsonl` with Table Tags (Track B Only)**:
+**Enrich Unity Catalog `tables-raw.jsonl` with Table and Column Tags (Track B
+Only)**:
 
-Because the standard Databricks tables listing API does not return Unity Catalog
-table tags, run `gcp-dama-fetch-table-tags` (`table_tags_fetcher.py`) after
-dumping development table metadata to query
-`system.information_schema.table_tags` on a development SQL warehouse and attach
-each table's `"tags"` block to `tables-raw.jsonl` (for Track A, the
-administrator runs this on the admin host in Step 1A before handoff). It submits
-SQL to `--warehouse_id` directly and starts a stopped warehouse, so check the
-warehouse `state` first as in Step 7 and pass a `RUNNING` warehouse, or get
-explicit user confirmation before starting one:
+Because the standard Databricks tables listing API returns neither Unity Catalog
+table tags nor column tags, run `gcp-dama-fetch-table-tags`
+(`table_tags_fetcher.py`) after dumping development table metadata. It queries
+`system.information_schema.table_tags` and
+`system.information_schema.column_tags` on a development SQL warehouse and
+attaches each table's `"tags"` block, and each column's `"tags"` block inside
+`"columns"`, to `tables-raw.jsonl` (for Track A, the administrator runs this on
+the admin host in Step 1A before handoff). It submits SQL to `--warehouse_id`
+directly and starts a stopped warehouse, so check the warehouse `state` first as
+in Step 7 and pass a `RUNNING` warehouse, or get explicit user confirmation
+before starting one:
 
 ```bash
 gcp-dama-fetch-table-tags \
@@ -488,6 +494,20 @@ gcp-dama-fetch-table-tags \
     --profile [Development-Workspace-Profile] \
     --warehouse_id [SQL-Warehouse-ID]
 ```
+
+-   Column tags keep only non-governed metadata tags, which
+    `gcp-dama-tablemap build` writes into BigQuery column descriptions. Governed
+    tags (tag policies, and the Databricks system tags `system.*`, `class.*`,
+    `sap.*` and `ai.*`) are dropped: they belong to the governance and access
+    policy migration. The command reads the governed tag keys from the Tag
+    Policies API (`GET /api/2.1/tag-policies`), or from
+    `system.tags.governed_tags` when the profile cannot call that API.
+-   If neither source can be read, the command still writes table tags but
+    leaves column tags unchanged and warns. Give the profile access to the Tag
+    Policies API or `SELECT` on `system.tags.governed_tags`, then run it again.
+-   A catalog whose tag query returns no rows (the profile may lack privileges
+    on it) keeps the table or column tags of an earlier run, with a warning.
+    Column tags that are kept still lose every key that is now governed.
 
 ### Step 6: Compile Table Mapping Payloads (`gcp-dama-tablemap build`) (Reference Environment)
 

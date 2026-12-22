@@ -80,6 +80,8 @@ _ADF_REPORT_NAME = "adf_dump_report.json"
 _ADF_GRAPH_REPORT_NAME = "adf_graph_report.json"
 # The dumper's `jobs/<job_id>.json` folder, beside an offline `local_dir`.
 _JOBS_DIR = "jobs"
+# The failure of a symlinked `jobs/` folder or job file, which S0 never reads.
+_SYMLINK_ERROR = "symlink, not followed"
 # `cluster_source` of all-purpose clusters; job clusters are read from jobs.
 _ALL_PURPOSE_SOURCES = frozenset({"UI", "API"})
 _WAREHOUSE_CONFIG_LOCATION = "warehouse_config"
@@ -503,6 +505,9 @@ class _SkeletonLoad:
     that cannot be read as a job is reported and not completed, and its job
     counts as listed, so it is not marked deleted. Stored jobs without a file
     are marked deleted.
+    A symlinked `jobs/` folder or file is reported as a failure and never
+    read; a symlinked folder leaves all stored jobs as they are, and a
+    symlinked file's job counts as listed.
 
     Args:
       jobs_dir: The dumped `jobs/` folder.
@@ -512,21 +517,18 @@ class _SkeletonLoad:
       The report of the load.
     """
     listed_ids: set[str] = set()
-    paths = sorted(jobs_dir.glob("*.json")) if jobs_dir.is_dir() else ()
+    if jobs_dir.is_symlink():  # Never followed: it may point outside the dump.
+      self._fail(str(jobs_dir), _SYMLINK_ERROR)
+      return self._report  # Not listed, so no stored job is marked deleted.
+    paths = sorted(jobs_dir.glob("*.json")) if jobs_dir.is_dir() else []
     for path in paths:
       listed_ids.add(ids.job(self._ws, path.stem))
-      repaired = None
+      if path.is_symlink():
+        self._fail(str(path), _SYMLINK_ERROR)
+        continue
       try:
         raw = path.read_bytes()
-        try:
-          parsed = json.loads(raw)
-        except ValueError:  # Bad JSON or UTF-8, maybe only the dumper's.
-          if (repaired := ipynb_repair.repair_redacted_json(raw)) is None:
-            raise
-          parsed = repaired.value
-        job = json_values.as_mapping(parsed)
-        if (raw_job_id := json_values.as_text(job.get("job_id"))) is None:
-          raise ValueError(f"no usable job_id: {job.get('job_id')!r}")
+        job, raw_job_id, repaired = _parse_job_file(raw)
       except (OSError, ValueError) as error:
         self._fail(str(path), str(error))
         continue
@@ -1545,6 +1547,23 @@ def _offline_load(
       suffix_fallback=True,
       offline_key=metastore_key.MetastoreKey(key, None, ()),
   )
+
+
+def _parse_job_file(
+    raw: bytes,
+) -> tuple[Mapping[str, object], str, ipynb_repair.RepairedJson | None]:
+  """Returns the job, `job_id` and repair (or None) of a file; or ValueError."""
+  repaired = None
+  try:
+    parsed = json.loads(raw)
+  except ValueError:  # Bad JSON or UTF-8, maybe only the dumper's.
+    if (repaired := ipynb_repair.repair_redacted_json(raw)) is None:
+      raise
+    parsed = repaired.value
+  job = json_values.as_mapping(parsed)
+  if (raw_job_id := json_values.as_text(job.get("job_id"))) is None:
+    raise ValueError(f"no usable job_id: {job.get('job_id')!r}")
+  return job, raw_job_id, repaired
 
 
 def _write_report(output_dir: pathlib.Path, report: SkeletonReport) -> None:

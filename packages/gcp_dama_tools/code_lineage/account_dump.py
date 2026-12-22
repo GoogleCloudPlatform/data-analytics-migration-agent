@@ -26,7 +26,7 @@ beside `databricks-account.json` (`adf_dump/`, `adf_dump.zip` or one
 """
 
 import collections
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 import contextlib
 import dataclasses
 import hashlib
@@ -124,6 +124,7 @@ def _parse_account_config(
 ) -> tuple[dict[str, object], config.LineageConfig]:
   """Parses the lineage config of an account dump without writing to disk."""
   lineage_dir = config_path(account_file).parent
+  root = account_file.parent
   account = json_values.as_mapping(_read_json(account_file))
   workspaces: list[dict[str, str | None]] = []
   for region, region_entry in sorted(account.items()):
@@ -132,9 +133,10 @@ def _parse_account_config(
     )
     ws_root = account_file.parent / region / "workspaces"
     for metadata_path in sorted(ws_root.glob("*/dumper-metadata.json")):
+      code_dir = metadata_path.parent / "code"
+      _refuse_outside(root, metadata_path, code_dir)
       metadata = json_values.as_mapping(_read_json(metadata_path))
       ws_id = json_values.as_text(metadata.get("id"))
-      code_dir = metadata_path.parent / "code"
       if metadata.get("kind") != "workspace" or ws_id is None:
         raise config.Error(f"{metadata_path}: not a workspace with an id")
       if not code_dir.is_dir():
@@ -168,12 +170,12 @@ def _parse_account_config(
         f"No dumped workspace with code in {account_file.parent}"
     )
   raw_config: dict[str, object] = {"output_dir": ".", "workspaces": workspaces}
-  root = account_file.parent
   adf_dumps = [
       path
       for path in (root / "adf_dump", root / "adf_dump.zip")
       if path.exists()
   ] + sorted(root.glob("adf_export_*.zip"))
+  _refuse_outside(root, *adf_dumps)
   if len(adf_dumps) > 1:
     raise config.Error(
         f"More than one ADF dump beside {account_file}:"
@@ -182,6 +184,19 @@ def _parse_account_config(
   if adf_dumps:
     raw_config["adf_dump"] = os.path.relpath(adf_dumps[0], lineage_dir)
   return raw_config, config.parse_config(raw_config, lineage_dir)
+
+
+def _refuse_outside(root: pathlib.Path, *paths: pathlib.Path) -> None:
+  """Raises `config.Error` if a discovered dump path resolves outside `root`."""
+  for path in paths:
+    try:
+      inside = path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError) as e:  # RuntimeError: a loop before 3.13.
+      raise config.Error(f"Cannot resolve {path}: {e}") from e
+    if not inside:
+      raise config.Error(
+          f"{path} links outside {root}; account dump links are not followed"
+      )
 
 
 def _write_account_config(
@@ -458,6 +473,7 @@ def _dump_digest(
 
   add_file(account_file)
   for metadata_path in sorted(root.glob("*/workspaces/*/dumper-metadata.json")):
+    _refuse_outside(root, metadata_path)  # Unlisted regions too.
     add_file(metadata_path)
     code_flag = int((metadata_path.parent / "code").is_dir())
     rel_ws = os.path.relpath(metadata_path.parent, root).replace("\\", "/")
@@ -466,14 +482,10 @@ def _dump_digest(
     if workspace.local_dir is None:
       continue
     ws_dir = workspace.local_dir.parent
-    for code_file in sorted(
-        p for p in workspace.local_dir.rglob("*") if p.is_file()
-    ):
-      add_file(code_file)
-    jobs_dir = ws_dir / "jobs"
-    if jobs_dir.is_dir():
-      for job_file in sorted(p for p in jobs_dir.glob("*.json") if p.is_file()):
-        add_file(job_file)
+    ws_files, links = _workspace_files(root, workspace.local_dir)
+    hasher.update(links)
+    for ws_file in ws_files:
+      add_file(ws_file)
     for extra in (
         "workspace-objects.json",
         "system_table_lineage.jsonl",
@@ -489,17 +501,48 @@ def _dump_digest(
     rel_adf = os.path.relpath(adf_path, root).replace("\\", "/")
     try:
       is_dir = adf_path.is_dir()
-      adf_files = (
-          sorted(p for p in adf_path.iterdir() if p.is_file())
+      adf_files, links = (
+          _split_symlinks(root, adf_path.iterdir())
           if is_dir
-          else [adf_path]
+          else ([adf_path], b"")
       )
     except OSError as e:
       raise config.Error(f"Cannot read {adf_path}: {e}") from e
-    hasher.update(f"A:{rel_adf}={int(is_dir)}\0".encode("utf-8"))
+    hasher.update(f"A:{rel_adf}={int(is_dir)}\0".encode("utf-8") + links)
     for adf_file in adf_files:
       add_file(adf_file)
   return hasher.hexdigest()
+
+
+def _workspace_files(
+    root: pathlib.Path, local_dir: pathlib.Path
+) -> tuple[list[pathlib.Path], bytes]:
+  """Returns a workspace's `code/`, then `jobs/*.json` files, and link marks."""
+  jobs_dir = local_dir.parent / "jobs"
+  job_paths: Iterable[pathlib.Path] = ()
+  if jobs_dir.is_symlink():
+    job_paths = [jobs_dir]  # Marked, never listed.
+  elif jobs_dir.is_dir():
+    job_paths = jobs_dir.glob("*.json")
+  code_files, code_links = _split_symlinks(root, local_dir.rglob("*"))
+  job_files, job_links = _split_symlinks(root, job_paths)
+  return code_files + job_files, code_links + job_links
+
+
+def _split_symlinks(
+    root: pathlib.Path, paths: Iterable[pathlib.Path]
+) -> tuple[list[pathlib.Path], bytes]:
+  """Returns the sorted regular files of `paths` and a mark per symlink."""
+  # Readers skip symlinks, so one is marked by path only, never looked up.
+  files: list[pathlib.Path] = []
+  marks: list[str] = []
+  for path in sorted(paths):
+    if path.is_symlink():
+      rel = os.path.relpath(path, root).replace("\\", "/")
+      marks.append(f"S:{rel}\0")
+    elif path.is_file():
+      files.append(path)
+  return files, "".join(marks).encode("utf-8")
 
 
 def _read_json(path: pathlib.Path) -> object:

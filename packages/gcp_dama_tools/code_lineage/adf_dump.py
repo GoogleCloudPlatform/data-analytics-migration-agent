@@ -19,8 +19,9 @@ or zip). Secrets in every string become `SECRET_MARKER` on read. Records are
 keyed by their tags, never by `id`, whose case can differ; pipeline activities
 are flattened, and runs are reduced to per-pipeline aggregates while streaming.
 Customer-data noise is counted and warned as `<file>:<line>` without record
-content; a dump that cannot be read raises `Error`. The reader never writes to
-the store.
+content; a dump that cannot be read raises `Error`, and so does a zip member or
+line over a size cap. Symlinks in a dump folder are warned and never followed.
+The reader never writes to the store.
 """
 
 import collections
@@ -33,7 +34,6 @@ import functools
 import io
 import itertools
 import json
-import lzma
 import os
 import pathlib
 import re
@@ -47,6 +47,14 @@ from . import json_values  # Relative imports for standalone package execution.
 
 READER_VERSION = "4"
 MAX_WARNINGS = 100
+# Uncompressed bytes per zip member and in total (not parsed-record memory).
+MAX_MEMBER_BYTES = 8 * 1024 * 1024 * 1024
+MAX_TOTAL_BYTES = 32 * 1024 * 1024 * 1024
+# Characters per JSONL line.
+MAX_LINE_CHARS = 64 * 1024 * 1024
+# Older Pythons read LZMA and bzip2 members unbounded, so they are refused.
+_BOUNDED_ZIP_METHODS = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+_SYMLINK_WARNING = "symlink, not followed"
 SECRET_MARKER = "[REDACTED_SECRET]"
 _MAX_JSON_TEXT_DEPTH = 3  # Nesting levels of JSON text scrubbed decoded.
 _ADF_PREFIX = "adf_"
@@ -505,77 +513,26 @@ def read_adf_dump(path: str | os.PathLike[str]) -> AdfDump:
 
   Raises:
     Error: If `path` is missing or neither a folder nor a zip, has no dump
-      file, a kind has files under both namings, or a file cannot be read.
+      file, a kind has files under both namings, a file cannot be read, or a
+      zip member or line is over `MAX_MEMBER_BYTES`, `MAX_TOTAL_BYTES` or
+      `MAX_LINE_CHARS`.
   """
   root = pathlib.Path(path)
   report = AdfDumpReport()
-  definitions: dict[Kind, dict[ObjectKey, Definition]] = {
-      kind: {} for kind in _DEFINITION_KINDS
-  }
-  tallies: collections.defaultdict[ObjectKey, _RunTally] = (
-      collections.defaultdict(_RunTally)
-  )
-  unmatched: collections.Counter[ObjectKey] = collections.Counter()
-  with _dump_files(root) as files:
-    # Discover each kind's files: the base file first, then parts by number.
-    parts: collections.defaultdict[Kind, list[tuple[int, str]]] = (
-        collections.defaultdict(list)
-    )
-    for name in files:
-      if match := _FILE_PATTERN.fullmatch(name):
-        part = int(match["part"]) if match["part"] else -1
-        parts[Kind(match["kind"])].append((part, name))
-    for kind in Kind:
-      names = [name for _, name in sorted(parts[kind])]
-      if len({name.startswith(_ADF_PREFIX) for name in names}) > 1:
-        raise Error(
-            f"ADF dump {root} has {kind} files under both namings:"
-            f" {', '.join(names)}"
-        )
-      if names:
-        report.files[kind] = names
-      else:
-        report.warn(f"no {kind} file")
-    if not report.files:
-      raise Error(f"ADF dump {root} has no [adf_]<kind>.jsonl file")
-    # Key the records, runs last so that every pipeline is known; the first
-    # definition of a key wins.
+  keyed = _KeyedRecords(report)
+  with _dump_files(root, report) as files:
+    _group_files_by_kind(files, root, report)
+    # Key the records, runs last so that every pipeline is known.
     for kind in (*_DEFINITION_KINDS, Kind.PIPELINE_RUNS):
       records = itertools.chain.from_iterable(
           _jsonl_records(files[name], name, kind, root, report)
           for name in report.files.get(kind, [])
       )
-      fields = (*_FACTORY_FIELDS, _NAME_FIELDS.get(kind, "name"))
       for name, line_no, record in records:
-        subscription, group, factory, object_name = (
-            json_values.as_text(record.get(field)) for field in fields
-        )
-        if not (subscription and group and factory and object_name):
-          report.skipped_records[kind] += 1
-          report.warn(f"{name}:{line_no}: missing key fields")
-          continue
-        key = ObjectKey(FactoryKey(subscription, group, factory), object_name)
-        if kind == Kind.PIPELINE_RUNS:
-          if key not in definitions[Kind.PIPELINES]:
-            unmatched[key] += 1
-            continue
-          try:
-            start = datetime.datetime.fromisoformat(str(record.get("runStart")))
-          except ValueError:
-            start = None
-          if start is None or start.tzinfo is None:  # Naive cannot be ordered.
-            start = None
-            report.bad_timestamps += 1
-            report.warn(f"{name}:{line_no}: unreadable runStart")
-          tallies[key].add(start, record.get("parameters"))
-          continue
-        if key in definitions[kind]:
-          report.duplicate_keys[kind] += 1
-          report.warn(f"{name}:{line_no}: duplicate {kind} key")
-          continue
-        definitions[kind][key] = Definition(key, record)
+        keyed.add(kind, name, line_no, record)
   # Summarize the report.
-  runs = {key: tally.result() for key, tally in sorted(tallies.items())}
+  definitions, unmatched = keyed.definitions, keyed.unmatched
+  runs = {key: tally.result() for key, tally in sorted(keyed.tallies.items())}
   report.records = {kind: len(definitions[kind]) for kind in _DEFINITION_KINDS}
   for counts in report.secrets_by_record_kind.values():
     report.secrets_replaced.update(counts)
@@ -605,6 +562,34 @@ def read_adf_dump(path: str | os.PathLike[str]) -> AdfDump:
       unmatched_runs=types.MappingProxyType(dict(sorted(unmatched.items()))),
       report=report,
   )
+
+
+def _group_files_by_kind(
+    names: Iterable[str], root: pathlib.Path, report: AdfDumpReport
+) -> None:
+  """Sets `report.files`: each kind's base file first, then parts by number."""
+  parts: collections.defaultdict[Kind, list[tuple[int, str]]] = (
+      collections.defaultdict(list)
+  )
+  for name in names:
+    if match := _FILE_PATTERN.fullmatch(name):
+      part = int(match["part"]) if match["part"] else -1
+      parts[Kind(match["kind"])].append((part, name))
+  for kind in Kind:
+    kind_names = [name for _, name in sorted(parts[kind])]
+    if len({name.startswith(_ADF_PREFIX) for name in kind_names}) > 1:
+      raise Error(
+          f"ADF dump {root} has {kind} files under both namings:"
+          f" {', '.join(kind_names)}"
+      )
+    if kind_names:
+      report.files[kind] = kind_names
+    else:
+      report.warn(f"no {kind} file")
+  if not report.files:
+    links = sum(w.endswith(_SYMLINK_WARNING) for w in report.warnings)
+    hint = f" ({links} symlink(s) not followed)" if links else ""
+    raise Error(f"ADF dump {root} has no [adf_]<kind>.jsonl file{hint}")
 
 
 def scrub_secrets(value: object) -> tuple[object, collections.Counter[str]]:
@@ -846,11 +831,120 @@ class _RunTally:
     )
 
 
+@dataclasses.dataclass
+class _KeyedRecords:
+  """The records of a dump keyed so far; the first definition of a key wins."""
+
+  report: AdfDumpReport
+  definitions: dict[Kind, dict[ObjectKey, Definition]] = dataclasses.field(
+      default_factory=lambda: {kind: {} for kind in _DEFINITION_KINDS}
+  )
+  tallies: collections.defaultdict[ObjectKey, _RunTally] = dataclasses.field(
+      default_factory=lambda: collections.defaultdict(_RunTally)
+  )
+  unmatched: collections.Counter[ObjectKey] = dataclasses.field(
+      default_factory=collections.Counter
+  )
+
+  def add(
+      self, kind: Kind, name: str, line_no: int, record: Mapping[str, object]
+  ) -> None:
+    """Keys `record` from line `line_no` of file `name`, or counts why not."""
+    fields = (*_FACTORY_FIELDS, _NAME_FIELDS.get(kind, "name"))
+    subscription, group, factory, object_name = (
+        json_values.as_text(record.get(field)) for field in fields
+    )
+    if not (subscription and group and factory and object_name):
+      self.report.skipped_records[kind] += 1
+      self.report.warn(f"{name}:{line_no}: missing key fields")
+      return
+    key = ObjectKey(FactoryKey(subscription, group, factory), object_name)
+    if kind == Kind.PIPELINE_RUNS:
+      self._add_run(key, name, line_no, record)
+    elif key in self.definitions[kind]:
+      self.report.duplicate_keys[kind] += 1
+      self.report.warn(f"{name}:{line_no}: duplicate {kind} key")
+    else:
+      self.definitions[kind][key] = Definition(key, record)
+
+  def _add_run(
+      self,
+      key: ObjectKey,
+      name: str,
+      line_no: int,
+      record: Mapping[str, object],
+  ) -> None:
+    """Tallies run `record` under its pipeline, or counts it unmatched."""
+    if key not in self.definitions[Kind.PIPELINES]:
+      self.unmatched[key] += 1
+      return
+    try:
+      start = datetime.datetime.fromisoformat(str(record.get("runStart")))
+    except ValueError:
+      start = None
+    if start is None or start.tzinfo is None:  # Naive cannot be ordered.
+      start = None
+      self.report.bad_timestamps += 1
+      self.report.warn(f"{name}:{line_no}: unreadable runStart")
+    self.tallies[key].add(start, record.get("parameters"))
+
+
+@dataclasses.dataclass
+class _ZipMembers:
+  """Opens the members of a dump zip within the uncompressed-size caps."""
+
+  archive: zipfile.ZipFile
+  root: pathlib.Path
+  total: int = 0
+
+  def open(self, name: str, info: zipfile.ZipInfo) -> IO[bytes]:
+    """Opens member `name`; raises `Error` if it passes a size cap."""
+    if info.compress_type not in _BOUNDED_ZIP_METHODS:
+      raise Error(
+          f"ADF dump {self.root}: {name} uses zip compression method"
+          f" {info.compress_type}; only stored and deflate are read"
+      )
+    size = info.file_size
+    if size > MAX_MEMBER_BYTES:
+      raise Error(
+          f"ADF dump {self.root}: {name} is {size:,} bytes uncompressed, over"
+          f" MAX_MEMBER_BYTES ({MAX_MEMBER_BYTES:,})"
+      )
+    self.total += size
+    if self.total > MAX_TOTAL_BYTES:
+      raise Error(
+          f"ADF dump {self.root}: reading {name} passes MAX_TOTAL_BYTES"
+          f" ({MAX_TOTAL_BYTES:,}) uncompressed"
+      )
+    # zipfile never reads a member past its recorded `file_size`.
+    return self.archive.open(info)
+
+
+def _folder_openers(
+    root: pathlib.Path, report: AdfDumpReport
+) -> dict[str, Callable[[], IO[bytes]]]:
+  """Returns an opener per regular file of dump folder `root`, by name."""
+  openers: dict[str, Callable[[], IO[bytes]]] = {}
+  try:
+    for entry in sorted(root.iterdir()):
+      if entry.is_symlink():  # Never followed: it may point outside the dump.
+        report.warn(f"{entry.name}: {_SYMLINK_WARNING}")
+      elif entry.is_file():
+        openers[entry.name] = functools.partial(entry.open, "rb")
+  except OSError as e:
+    raise Error(f"Cannot read ADF dump {root}: {e}") from e
+  return openers
+
+
 @contextlib.contextmanager
 def _dump_files(
-    root: pathlib.Path,
+    root: pathlib.Path, report: AdfDumpReport
 ) -> Iterator[Mapping[str, Callable[[], IO[bytes]]]]:
-  """Yields an opener per file of the dump folder or zip, by base name."""
+  """Yields an opener per file of the dump folder or zip, by base name.
+
+  A symlink in a dump folder is warned in `report` and skipped; a zip member
+  opener raises `Error` past `MAX_MEMBER_BYTES` or `MAX_TOTAL_BYTES`.
+  """
   try:
     is_dir = stat.S_ISDIR(root.stat().st_mode)
   except FileNotFoundError as e:
@@ -858,15 +952,7 @@ def _dump_files(
   except OSError as e:
     raise Error(f"Cannot read ADF dump {root}: {e}") from e
   if is_dir:
-    try:
-      openers = {
-          file.name: functools.partial(file.open, "rb")
-          for file in root.iterdir()
-          if file.is_file()
-      }
-    except OSError as e:
-      raise Error(f"Cannot read ADF dump {root}: {e}") from e
-    yield openers
+    yield _folder_openers(root, report)
     return
   try:
     archive = zipfile.ZipFile(root)
@@ -889,11 +975,13 @@ def _dump_files(
     prefix = ""
     if len(folders) == 1 and not any(map(_FILE_PATTERN.fullmatch, flat)):
       prefix = f"{folders.pop()}/"
-    yield {
-        name.removeprefix(prefix): functools.partial(archive.open, info)
-        for name, info in members
-        if name.startswith(prefix) and "/" not in name.removeprefix(prefix)
-    }
+    capped = _ZipMembers(archive, root)
+    openers: dict[str, Callable[[], IO[bytes]]] = {}
+    for name, info in members:
+      base = name.removeprefix(prefix)
+      if name.startswith(prefix) and "/" not in base:
+        openers[base] = functools.partial(capped.open, base, info)
+    yield openers
 
 
 def _jsonl_records(
@@ -905,14 +993,15 @@ def _jsonl_records(
 ) -> Iterator[tuple[str, int, Mapping[str, object]]]:
   """Yields `(name, line number, scrubbed record)` per JSON line of `kind`."""
   try:
-    with io.TextIOWrapper(open_file(), encoding="utf-8") as lines:
-      yield from _scrubbed_lines(lines, name, kind, report)
+    with io.TextIOWrapper(open_file(), encoding="utf-8") as text:
+      # Reads one character past the cap, so a longer line is caught.
+      lines = iter(functools.partial(text.readline, MAX_LINE_CHARS + 1), "")
+      yield from _scrubbed_lines(lines, name, kind, root, report)
   except (
       OSError,
       EOFError,
       RuntimeError,
       UnicodeDecodeError,
-      lzma.LZMAError,
       zipfile.BadZipFile,
       zlib.error,
   ) as e:  # Corrupt, encrypted or unsupported zip members raise these.
@@ -920,10 +1009,19 @@ def _jsonl_records(
 
 
 def _scrubbed_lines(
-    lines: Iterable[str], name: str, kind: Kind, report: AdfDumpReport
+    lines: Iterable[str],
+    name: str,
+    kind: Kind,
+    root: pathlib.Path,
+    report: AdfDumpReport,
 ) -> Iterator[tuple[str, int, Mapping[str, object]]]:
   """Yields the scrubbed JSON lines of file `name`; counts the other lines."""
   for line_no, line in enumerate(lines, start=1):
+    if len(line.removesuffix("\n")) > MAX_LINE_CHARS:
+      raise Error(
+          f"ADF dump {root}: {name}:{line_no}: line longer than"
+          f" MAX_LINE_CHARS ({MAX_LINE_CHARS:,})"
+      )
     if not line.strip():
       continue
     try:

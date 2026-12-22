@@ -16,6 +16,8 @@
 
 `QUERIES` are written against the views of `raw/views_duckdb.sql`, so a reader
 can rerun them from the pack folder; `write` saves each one with its result.
+Text cells of a result that start with a formula character get a leading `'`,
+so a spreadsheet does not run them (OWASP CSV injection guidance).
 """
 
 import dataclasses
@@ -36,6 +38,9 @@ _FOCUS_SQL = """
       upstream_tables + downstream_tables DESC, table_id
     LIMIT 1
 """
+# First characters that start a spreadsheet formula. `contains`, unlike `IN`
+# (a hash join), keeps the subquery's order.
+_FORMULA_CHARS_SQL = "'=+-@＝＋－＠' || chr(9) || chr(10) || chr(13)"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,6 +236,8 @@ def write(
 ) -> tuple[str, dict[str, int]]:
   """Writes `queries/<name>/query.sql` and `result.csv` under `pack_dir`.
 
+  `result.csv` neutralizes formula-leading text cells; `query.sql` does not.
+
   Args:
     conn: A connection that holds the export tables of `pack_tables.build`.
     pack_dir: The pack folder.
@@ -251,7 +258,25 @@ def write(
         f"-- {query.question}.\n{sql};\n", "utf-8"
     )
     csv_path = pack_tables.sql_literal(str(query_dir / "result.csv"))
+    safe_sql = _spreadsheet_safe_sql(conn, sql)
     ((rows[query.name],),) = conn.execute(
-        f"COPY ({sql}) TO {csv_path} (HEADER)"
+        f"COPY ({safe_sql}) TO {csv_path} (HEADER)"
     ).fetchall()
   return focus, rows
+
+
+def _spreadsheet_safe_sql(conn: duckdb.DuckDBPyConnection, sql: str) -> str:
+  """Returns `sql` with a `'` before each text cell that starts a formula."""
+  columns = conn.execute(f"DESCRIBE SELECT * FROM ({sql})").fetchall()
+  items: list[str] = []
+  for name, column_type, *_ in columns:
+    column = pack_tables.sql_identifier(name)
+    if column_type == "VARCHAR":
+      first = f"left({column}, 1)"
+      items.append(
+          f"CASE WHEN {first} <> '' AND contains({_FORMULA_CHARS_SQL}, {first})"
+          f" THEN '''' || {column} ELSE {column} END AS {column}"
+      )
+    else:
+      items.append(column)
+  return f"SELECT {', '.join(items)} FROM ({sql})"

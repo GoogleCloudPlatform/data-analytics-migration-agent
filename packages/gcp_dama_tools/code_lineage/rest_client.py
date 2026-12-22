@@ -76,7 +76,7 @@ _TRANSIENT_REQUESTS_ERRORS = (
     requests.exceptions.ChunkedEncodingError,
     requests.exceptions.ContentDecodingError,
 )
-# The TLS 1.2 cipher suites allowed: forward secret (ECDHE or DHE) and AEAD
+# The TLS 1.2 cipher suites allowed: forward secret (ECDHE) and AEAD
 # (AES-GCM or ChaCha20-Poly1305). `SSLContext.set_ciphers` only affects TLS 1.2
 # and older, so the TLS 1.3 suites, all forward secret and AEAD, stay enabled.
 _TLS12_PFS_AEAD_CIPHERS = ":".join((
@@ -86,9 +86,6 @@ _TLS12_PFS_AEAD_CIPHERS = ":".join((
     "ECDHE-RSA-CHACHA20-POLY1305",
     "ECDHE-ECDSA-AES128-GCM-SHA256",
     "ECDHE-RSA-AES128-GCM-SHA256",
-    "DHE-RSA-AES256-GCM-SHA384",
-    "DHE-RSA-CHACHA20-POLY1305",
-    "DHE-RSA-AES128-GCM-SHA256",
 ))
 
 

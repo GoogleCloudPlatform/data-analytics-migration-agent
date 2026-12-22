@@ -88,6 +88,7 @@ _RESERVED_STAGE_NAMES: frozenset[str] = frozenset({".", ".."})
 _SURROGATE_ESCAPE: re.Pattern[str] = re.compile(r"\\u[dD][89a-fA-F]")
 _BATCH_VIEW = "_graph_store_batch"
 _MERGED_TABLE = "_graph_store_merged"
+_OLDER_ADF_TABLE = "_graph_store_older_adf"
 
 _STRING = pa.string()
 _TIMESTAMP = pa.timestamp("us", tz="UTC")
@@ -299,6 +300,70 @@ WHERE status = '{model.EvidenceStatus.ACTIVE.value}'
 GROUP BY src_id, dst_id, edge_kind, path_id
 """
 
+_S0 = model.StageName.S0_SKELETON.value
+_ADF_NODE_KINDS_SQL = (
+    f"'{model.NodeKind.ADF_PIPELINE.value}',"
+    f" '{model.NodeKind.ADF_ACTIVITY.value}'"
+)
+# The S0 `adf:` units that hold a row of another reader version (NULL too).
+_OLDER_ADF_UNITS_SQL = f"""
+    SELECT unit_id FROM stage_unit
+    WHERE stage = '{_S0}' AND starts_with(unit_id, 'adf:')
+      AND content_hash IS DISTINCT FROM $1
+"""
+_DELETE_OLDER_ADF_UNITS_SQL = f"""
+    DELETE FROM stage_unit
+    WHERE stage = '{_S0}' AND unit_id IN ({_OLDER_ADF_UNITS_SQL})
+    RETURNING unit_id
+"""
+# Adds to the purge table the Datasets that S2 created and that purged
+# evidence points at or from, e.g. a table named by a bound ADF value.
+_ADD_PURGED_DATASETS_SQL = f"""
+    INSERT INTO {_OLDER_ADF_TABLE} (row_kind, row_key, owner)
+    WITH endpoint AS (
+      SELECT unnest([e.src_id, e.dst_id]) AS id FROM evidence AS e
+      WHERE e.evidence_id IN (
+        SELECT row_key FROM {_OLDER_ADF_TABLE} WHERE row_kind = 'evidence'
+      )
+    )
+    SELECT DISTINCT 'dataset', d.id, NULL FROM node AS d JOIN endpoint USING (id)
+    WHERE d.kind = '{model.NodeKind.DATASET.value}'
+      AND d.created_stage = '{model.StageName.S2_STATIC_BINDING.value}'
+"""
+# Deletes the S2 completions of every path from an entry of a purged owner. S2
+# completes only an entry's own path, also when the evidence lies on a `%run`
+# or `notebook.run` path below it, so a resumed S2 binds the whole chain again.
+_DELETE_PURGED_PATH_UNITS_SQL = f"""
+    DELETE FROM stage_unit
+    WHERE stage = '{model.StageName.S2_STATIC_BINDING.value}' AND unit_id IN (
+      SELECT path_id FROM invocation_path
+      WHERE starts_with(entry_id, 'adf:')
+        AND split_part(entry_id, '/pl:', 1) IN (
+          SELECT owner FROM {_OLDER_ADF_TABLE} WHERE owner IS NOT NULL
+        )
+    )
+"""
+# Derived from evidence and Datasets; the end of the stage run rebuilds them.
+_TABLE_GRAPH_TABLES = ("table_edge", "table_edge_via", "table_node")
+_DELETE_PURGED_EVIDENCE_SQL = f"""
+    DELETE FROM evidence WHERE evidence_id IN (
+      SELECT row_key FROM {_OLDER_ADF_TABLE} WHERE row_kind = 'evidence'
+    )
+"""
+# Run after `_DELETE_PURGED_EVIDENCE_SQL`: a Dataset that remaining evidence
+# still names stays.
+_DELETE_PURGED_NODES_SQL = f"""
+    DELETE FROM node
+    WHERE id IN (
+        SELECT row_key FROM {_OLDER_ADF_TABLE} WHERE row_kind = 'node'
+      )
+      OR (id IN (
+          SELECT row_key FROM {_OLDER_ADF_TABLE} WHERE row_kind = 'dataset'
+        )
+        AND NOT EXISTS (SELECT 1 FROM evidence AS e WHERE e.src_id = node.id)
+        AND NOT EXISTS (SELECT 1 FROM evidence AS e WHERE e.dst_id = node.id))
+"""
+
 _INSERT_TABLE_EDGES_SQL = f"""
 INSERT INTO table_edge (src_id, dst_id, level, kinds, referenced, flow_count)
 SELECT src_id, dst_id, level, kinds, referenced, flow_count
@@ -352,6 +417,106 @@ ORDER BY dataset_id
 def utc_now() -> datetime.datetime:
   """The default `Clock`: the current time in UTC."""
   return datetime.datetime.now(datetime.timezone.utc)
+
+
+def older_adf_owners_sql(table_ref: str) -> str:
+  """Returns SQL listing the ADF rows of owners without a current-reader unit.
+
+  Each ADF row has one owner, the unit `adf:<factory>` of its factory: an ADF
+  pipeline or activity node by its ID up to `/pl:`, a derived DLT unit
+  (`id_derived`) by its `adf_factory` attr, and non-human evidence by the
+  `adf:` entry of its path, else by its `src_id`'s owner. An owner is current
+  when it has S0 `stage_unit` rows and each has `content_hash` `$1`, the reader
+  version; else (no row, or a row with NULL or another version) it is older.
+  Human evidence is never listed.
+
+  Args:
+    table_ref: How the query reads each table, with `{table}` in place of its
+      name, e.g. `{table}` or `g.{table}`.
+
+  Returns:
+    A query with parameter `$1` that yields `(row_kind, row_key, owner)`:
+    `evidence` rows keyed by `evidence_id` and `node` rows keyed by `id`.
+  """
+  evidence, node, stage_unit, path = (
+      table_ref.replace("{table}", table)
+      for table in ("evidence", "node", "stage_unit", "invocation_path")
+  )
+  return f"""
+      WITH node_owner AS (
+        SELECT id, CASE WHEN kind IN ({_ADF_NODE_KINDS_SQL})
+            THEN split_part(id, '/pl:', 1)
+            ELSE 'adf:' || json_extract_string(attrs, '$.adf_factory')
+          END AS owner
+        FROM {node}
+        WHERE kind IN ({_ADF_NODE_KINDS_SQL})
+          OR (kind = '{model.NodeKind.CODE_UNIT.value}'
+            AND json_extract_string(attrs, '$.id_derived') = 'true'
+            AND json_extract_string(attrs, '$.adf_factory') IS NOT NULL)
+      ), evidence_owner AS (
+        SELECT e.evidence_id, coalesce(
+            if(starts_with(p.entry_id, 'adf:'),
+              split_part(p.entry_id, '/pl:', 1), NULL),
+            if(starts_with(e.src_id, 'adf:'),
+              split_part(e.src_id, '/pl:', 1), NULL),
+            n.owner) AS owner
+        FROM {evidence} AS e
+        LEFT JOIN {path} AS p ON p.path_id = e.path_id
+        LEFT JOIN node_owner AS n ON n.id = split_part(e.src_id, '#', 1)
+        WHERE e.kind <> '{model.EvidenceKind.HUMAN.value}'
+      ), owned AS (
+        SELECT 'evidence' AS row_kind, evidence_id AS row_key, owner
+        FROM evidence_owner WHERE owner IS NOT NULL
+        UNION ALL
+        SELECT 'node', id, owner FROM node_owner
+      )
+      SELECT row_kind, row_key, owner FROM owned
+      WHERE owner NOT IN (
+        SELECT unit_id FROM {stage_unit}
+        WHERE stage = '{_S0}' AND unit_id IS NOT NULL
+        GROUP BY unit_id
+        HAVING bool_and(content_hash IS NOT DISTINCT FROM $1)
+      )
+      ORDER BY owner, row_kind, row_key
+  """
+
+
+def has_older_adf_rows(
+    conn: duckdb.DuckDBPyConnection, reader_version: str
+) -> bool:
+  """Returns whether `GraphStore.purge_older_adf_rows` would delete a row.
+
+  Args:
+    conn: A connection to the store; read-only is enough.
+    reader_version: The current `adf_dump.READER_VERSION`.
+  """
+  owners_sql = older_adf_owners_sql("{table}")
+  rows = conn.execute(
+      f"SELECT EXISTS ({owners_sql}) OR EXISTS ({_OLDER_ADF_UNITS_SQL})",
+      [reader_version],
+  ).fetchall()
+  return bool(rows[0][0])
+
+
+@dataclasses.dataclass(frozen=True)
+class AdfPurge:
+  """What `GraphStore.purge_older_adf_rows` deleted.
+
+  Attributes:
+    evidence_deleted: The number of evidence rows deleted.
+    units: The `adf:<factory>` units whose S0 completions were deleted.
+    nodes_deleted: The number of ADF, derived DLT unit and Dataset nodes
+      deleted.
+  """
+
+  evidence_deleted: int
+  units: frozenset[str]
+  nodes_deleted: int
+
+  @property
+  def deleted_any(self) -> bool:
+    """Whether the purge deleted any row."""
+    return bool(self.evidence_deleted or self.units or self.nodes_deleted)
 
 
 def _without_lone_surrogates(value: object) -> object:
@@ -1159,6 +1324,77 @@ class GraphStore:
         )
         for table in schema.TABLES
     }
+
+  def purge_older_adf_rows(self, reader_version: str) -> AdfPurge:
+    """Deletes the ADF rows that an older ADF dump reader wrote.
+
+    In one transaction: the evidence and nodes that `older_adf_owners_sql`
+    lists, the Datasets that S2 created and that only deleted evidence named,
+    the S2 completions of the paths from those owners' entries, every S0
+    completion of an `adf:` unit with a completion whose `content_hash` is not
+    `reader_version` (NULL included), then, if anything was deleted, every
+    edge, re-derived from the remaining evidence as by `derive_edges`, and the
+    table graph, emptied until a stage run rebuilds it, and the stage snapshots
+    (see `_delete_snapshots`).
+
+    Args:
+      reader_version: The current `adf_dump.READER_VERSION`.
+
+    Returns:
+      What was deleted.
+    """
+    owners_sql = older_adf_owners_sql("{table}")
+    with self._transaction():
+      self._conn.execute(
+          f"CREATE OR REPLACE TEMP TABLE {_OLDER_ADF_TABLE} AS {owners_sql}",
+          [reader_version],
+      )
+      self._conn.execute(_ADD_PURGED_DATASETS_SQL)
+      ((evidence_deleted,),) = self._conn.execute(
+          _DELETE_PURGED_EVIDENCE_SQL
+      ).fetchall()
+      ((nodes_deleted,),) = self._conn.execute(
+          _DELETE_PURGED_NODES_SQL
+      ).fetchall()
+      self._conn.execute(_DELETE_PURGED_PATH_UNITS_SQL)
+      self._conn.execute(f"DROP TABLE {_OLDER_ADF_TABLE}")
+      units = self._conn.execute(
+          _DELETE_OLDER_ADF_UNITS_SQL, [reader_version]
+      ).fetchall()
+      purge = AdfPurge(
+          evidence_deleted=evidence_deleted,
+          units=frozenset(unit_id for (unit_id,) in units),
+          nodes_deleted=nodes_deleted,
+      )
+      if purge.deleted_any:
+        self._conn.execute("DELETE FROM edge")
+        self._conn.execute(_DERIVE_EDGES_SQL)
+        for table in _TABLE_GRAPH_TABLES:
+          self._conn.execute(f"DELETE FROM {table}")
+        # Before the commit: if it fails, the next S0 purges and retries it.
+        self._delete_snapshots()
+    return purge
+
+  def _delete_snapshots(self) -> None:
+    """Deletes the files `snapshot` writes, and each stage folder it empties.
+
+    A symlink, as `snapshot_root`, a stage folder or a file, is never followed
+    or deleted, and other files stay, with their folder.
+    """
+    root = self._snapshot_root
+    if root.is_symlink() or not root.is_dir():
+      return
+    for stage_dir in sorted(root.iterdir()):
+      if stage_dir.is_symlink() or not stage_dir.is_dir():
+        continue
+      removed = False
+      for table in schema.TABLES:
+        snapshot_file = stage_dir / f"{table}.parquet"
+        if not snapshot_file.is_symlink() and snapshot_file.is_file():
+          snapshot_file.unlink()
+          removed = True
+      if removed and not any(stage_dir.iterdir()):
+        stage_dir.rmdir()
 
   def derive_edges(self) -> int:
     """Rebuilds the `edge` table from active evidence.

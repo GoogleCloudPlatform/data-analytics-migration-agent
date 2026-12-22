@@ -30,6 +30,7 @@ import pathlib
 from typing import Protocol
 
 # Relative imports for standalone package execution.
+from . import adf_dump
 from . import config as config_lib
 from . import model
 from . import store as store_lib
@@ -426,7 +427,10 @@ def run_pipeline(
   or starts a new run of that stage if its `extractor_version` changed; stages
   before it are skipped and the later ones run as new runs. If no selected stage
   has an unfinished run, nothing runs. Without `resume`, every selected stage
-  gets a new run.
+  gets a new run. While the store holds rows that an older ADF dump reader
+  wrote (`store.has_older_adf_rows`), which S0 purges, a resume that
+  would skip S0 instead runs every selected stage as a new run, S0 first, so
+  the stages after S0 rebuild what the purge deleted.
 
   Args:
     lineage_config: The pipeline configuration.
@@ -441,8 +445,9 @@ def run_pipeline(
     The finished stages, and the failed stage and its error if one failed.
 
   Raises:
-    ValueError: If a stage's key is not its name, the selection is invalid, or
-      the store at `db_path` has an incompatible schema.
+    ValueError: If a stage's key is not its name, the selection is invalid, the
+      store at `db_path` has an incompatible schema, or it holds rows of an
+      older ADF dump reader and S0 is not selected.
   """
   if mismatched := {k: s.name for k, s in stages.items() if s.name != k}:
     names = ", ".join(f"{key} holds {name}" for key, name in mismatched.items())
@@ -454,12 +459,28 @@ def run_pipeline(
       lineage_config.db_path, lineage_config.snapshot_root, clock=clock
   ) as graph:
     resume_run_id: str | None = None
+    run = selected
     if resume:
       if (resume_point := _resume_point(graph, stages, selected)) is None:
         _LOGGER.info("Nothing to resume")
         return PipelineSummary(())
-      selected, resume_run_id = resume_point
-    for index, name in enumerate(selected):
+      run, resume_run_id = resume_point
+    if run[:1] != [_S0] and store_lib.has_older_adf_rows(
+        graph.connection, adf_dump.READER_VERSION
+    ):
+      if _S0 not in selected:
+        raise ValueError(
+            "The store holds rows of an older ADF dump reader, which only"
+            f" {_S0.value} purges: run all stages first"
+        )
+      _LOGGER.warning(
+          "Running every selected stage as a new run, %s first: it purges"
+          " rows of an older ADF dump reader",
+          _S0.value,
+      )
+      # `selected` starts with S0, then every later selected stage.
+      run, resume_run_id = selected, None
+    for index, name in enumerate(run):
       try:
         outcomes.append(
             _run_stage(

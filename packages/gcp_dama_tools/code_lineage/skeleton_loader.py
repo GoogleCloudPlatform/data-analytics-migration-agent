@@ -1339,7 +1339,9 @@ class SkeletonStage:
   With `adf_dump` set, the stage then reads the ADF dump offline, secrets
   replaced and runs reduced, writes its report to
   `skeleton/adf_dump_report.json`, and writes its pipelines, activities and
-  notebook `RUNS` (`adf_graph`), one batch per factory.
+  notebook `RUNS` (`adf_graph`), one batch per factory. First, with or without
+  `adf_dump`, it deletes the rows of factories that an older ADF dump reader
+  wrote (`GraphStore.purge_older_adf_rows`).
   """
 
   def __init__(
@@ -1376,7 +1378,9 @@ class SkeletonStage:
       config names one, with the `adf_pipeline_nodes`, `adf_activity_nodes`,
       `adf_dlt_units` (derived DLT units only; a loaded pipeline that DLT calls
       link to counts with its workspace's pipelines), `adf_runs_evidence` and
-      `adf_observed_runs_evidence` written.
+      `adf_observed_runs_evidence` written; `adf_older_reader_evidence_purged`,
+      `adf_older_reader_units_purged` and `adf_older_reader_nodes_purged` too
+      if the purge of older ADF reader rows deleted any.
 
     Raises:
       ValueError: If an option is unknown or invalid.
@@ -1384,7 +1388,14 @@ class SkeletonStage:
       adf_dump.Error: If the configured ADF dump cannot be read.
     """
     code_options, skeleton_options = split_options(context.options)
-    counts: collections.Counter[str] = collections.Counter()
+    purge = context.store.purge_older_adf_rows(adf_dump.READER_VERSION)
+    # The purged units are no longer completed: a resume rewrites them.
+    context = dataclasses.replace(
+        context, completed_unit_ids=context.completed_unit_ids - purge.units
+    )
+    counts: collections.Counter[str] = collections.Counter(
+        _older_adf_reader_counts(context, purge)
+    )
     for workspace in context.config.workspaces:
       export, report = self._load_workspace(
           context, workspace, code_options, skeleton_options
@@ -1490,6 +1501,25 @@ class SkeletonStage:
     with self._client_factory(workspace, code_options) as client:
       report = _load_live_skeleton(context, workspace, client, skeleton_options)
     return export, report
+
+
+def _older_adf_reader_counts(
+    context: pipeline.StageContext, purge: store.AdfPurge
+) -> dict[str, int]:
+  """Returns the counts of `purge`, empty if it deleted nothing; logs them."""
+  if not purge.deleted_any:
+    return {}
+  counts = {
+      "adf_older_reader_evidence_purged": purge.evidence_deleted,
+      "adf_older_reader_units_purged": len(purge.units),
+      "adf_older_reader_nodes_purged": purge.nodes_deleted,
+  }
+  context.logger.warning(
+      "Deleted the rows that an older ADF dump reader wrote: %s, units e.g. %s",
+      counts,
+      ", ".join(sorted(purge.units)[:5]) or "none",
+  )
+  return counts
 
 
 def _load_live_skeleton(
@@ -1775,7 +1805,7 @@ def _load_known_dlt_pipelines(
 def _write_adf_factory(
     context: pipeline.StageContext, graph: adf_graph.AdfGraph, unit_id: str
 ) -> None:
-  """Replaces a factory's stored ADF nodes and derived DLT units by `graph`."""
+  """Replaces a factory's ADF rows by `graph`; tags its unit with the reader."""
   sql = context.store.connection.execute
   stored = sql(
       "SELECT id FROM node WHERE kind IN (?, ?) AND starts_with(id, ?)",
@@ -1827,7 +1857,7 @@ def _write_adf_factory(
       for node in graph.nodes
   )
   context.write_batch(
-      [model.CompletedUnit(unit_id)],
+      [model.CompletedUnit(unit_id, adf_dump.READER_VERSION)],
       nodes=itertools.chain(rows, gone),
       evidence=graph.evidence,
   )

@@ -350,7 +350,8 @@ def load_or_ensure_lineage_graph(
   """Returns the latest `lineage_graph.json`, rebuilding only if inputs changed.
 
   Reuses `<account_dir>/lineage/reports/<last_stage>/lineage_graph.json` when
-  its `.dump_digest` matches the current dump files and stage versions.
+  its `.dump_digest` matches the current dump files and stage versions, and the
+  store holds no rows of an older ADF dump reader.
 
   Args:
     account_file: The dump's `databricks-account.json`.
@@ -379,10 +380,32 @@ def load_or_ensure_lineage_graph(
         cached_digest = digest_path.read_text(encoding="utf-8").strip()
       except OSError:
         cached_digest = ""
-      if cached_digest == digest:
+      if cached_digest == digest and not _holds_older_adf_rows(lineage_config):
         return json_values.as_mapping(_read_json(graph_path))
     _write_account_config(account_file, raw_config)
     return _run_unlocked(account_file, lineage_config, stages).lineage_graph()
+
+
+def _holds_older_adf_rows(lineage_config: config.LineageConfig) -> bool:
+  """Returns whether the store holds rows that only a new S0 run purges."""
+  # A `.dump_digest` from before `adf:` units recorded the reader version still
+  # matches, so a cached graph must not skip that purge. Read-only, so a cache
+  # hit neither writes nor fails while another process reads the store. An
+  # unusable store, or one of another schema version, raises `config.Error`.
+  db_path = os.fspath(lineage_config.db_path)
+  try:
+    with duckdb.connect(db_path, read_only=True) as conn:
+      versions = conn.execute(
+          "SELECT schema_version FROM store_meta"
+      ).fetchall()
+      if versions != [(store.SCHEMA_VERSION,)]:
+        raise config.Error(
+            f"{db_path}: schema version {versions}, not"
+            f" {store.SCHEMA_VERSION} of this build"
+        )
+      return store.has_older_adf_rows(conn, adf_dump.READER_VERSION)
+  except duckdb.Error as e:
+    raise config.Error(f"{db_path}: {e}") from e
 
 
 def _run_unlocked(

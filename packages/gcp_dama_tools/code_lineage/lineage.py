@@ -52,7 +52,8 @@ several.
 reports of its latest stage run, which must have finished, the `explorer.html`
 page of its migration groups, ready queries and a README to `<out>/<name>/`,
 and zips that folder to `<out>/<name>.zip`; it exits 2 when the store or the
-reports cannot be read.
+reports cannot be read, or the store still holds rows of an older ADF dump
+reader.
 """
 
 import argparse

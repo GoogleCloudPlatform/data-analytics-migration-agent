@@ -18,7 +18,9 @@
 store file never changes. The store is not trusted: every pack refuses a store
 with a DuckDB WAL file or that defines anything but its own base tables, and
 checks for views, macros and column expressions (which would run inside the
-pack queries) before any query reads `g`. It reads the planning
+pack queries) before any query reads `g`. It also refuses a store that still
+holds rows of an older ADF dump reader, which may keep values that the current
+reader scrubs. It reads the planning
 reports of the stage of the latest stage run, which must have finished, since
 the `table_*` tables hold its projection. It writes the table-only export of
 `pack_tables`, optionally a copy of every store table (refusing JSON column
@@ -30,6 +32,7 @@ and swapped in only when complete, so a failed run keeps the previous pack.
 
 import collections
 from collections.abc import Mapping, Sequence
+import dataclasses
 import json
 import pathlib
 import re
@@ -39,6 +42,7 @@ import zipfile
 
 import duckdb
 
+from . import adf_dump
 from . import config
 from . import explorer
 from . import model
@@ -115,10 +119,20 @@ _STORE_COLUMN_EXPRESSIONS = frozenset({
 # tampered store may hold others.
 _STORE_TABLES = frozenset((*schema.TABLES, "store_meta"))
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_MAX_NAMED_OWNERS = 5
 
 
 class Error(ValueError):
   """The store or its reports cannot be packed."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Inputs:
+  """The reports of the store's latest stage run, which a pack is built from."""
+
+  report_dir: pathlib.Path
+  reports: show.Reports
+  lineage_tables: Mapping[str, pack_tables.LineageTable]
 
 
 def _check_target(
@@ -285,6 +299,151 @@ def _attach_store(
   _check_store_catalog(conn, db_path)
 
 
+def _check_adf_reader(
+    conn: duckdb.DuckDBPyConnection, db_path: pathlib.Path
+) -> None:
+  """Raises `Error` if the store `g` holds rows of an older ADF dump reader."""
+  owners_sql = store.older_adf_owners_sql("g.{table}")
+  rows = conn.execute(
+      # A tampered store's ADF node without an ID has no owner.
+      "SELECT DISTINCT coalesce(owner, '<missing ID>') AS owner"
+      f" FROM ({owners_sql}) ORDER BY owner LIMIT {_MAX_NAMED_OWNERS + 1}",
+      [adf_dump.READER_VERSION],
+  ).fetchall()
+  if not rows:
+    return
+  named = ", ".join(owner for (owner,) in rows[:_MAX_NAMED_OWNERS])
+  if len(rows) > _MAX_NAMED_OWNERS:
+    named += ", ..."
+  raise Error(
+      f"{db_path} holds rows of an older ADF dump reader (units {named}),"
+      " which may keep values that this reader scrubs; run `lineage run` to"
+      " purge them"
+  )
+
+
+def _read_inputs(
+    conn: duckdb.DuckDBPyConnection,
+    lineage_config: config.LineageConfig,
+) -> _Inputs:
+  """Attaches the store as `g` and reads the reports of its latest stage run."""
+  db_path = lineage_config.db_path
+  try:
+    _attach_store(conn, db_path)
+    _check_adf_reader(conn, db_path)
+    latest_run = conn.execute(_LATEST_RUNS_SQL).fetchone()
+  except duckdb.Error as e:
+    raise Error(f"Cannot read the store {db_path}: {e}") from e
+  if latest_run is None:
+    raise Error(f"{db_path} has no stage run; run `lineage run`")
+  stage_name, finished_at, counts_json = latest_run
+  if finished_at is None:
+    raise Error(
+        f"{db_path}: the latest {stage_name} run is unfinished; finish it"
+        " with `lineage run --resume` first"
+    )
+  if counts_json is not None:
+    try:
+      recorded = json.loads(counts_json)
+    except ValueError:
+      recorded = None
+    if isinstance(recorded, dict) and all(
+        k in recorded for k in ("table_node", "table_edge", "table_edge_via")
+    ):
+      expected = (
+          recorded["table_node"],
+          recorded["table_edge"],
+          recorded["table_edge_via"],
+      )
+      live = conn.execute(_LIVE_COUNTS_SQL).fetchone()
+      if live != expected:
+        raise Error(
+            f"{db_path}: table graph counts {live} do not match the latest"
+            f" finished {stage_name} run {expected}; run `lineage run`"
+        )
+  try:
+    stage = model.parse_stage_name(stage_name)
+  except ValueError as e:
+    raise Error(f"{db_path}: {e}") from e
+
+  # That stage's reports.
+  report_dir = (
+      lineage_config.output_dir / outputs.REPORTS_DIR_NAME / stage.value
+  )
+  graph_path = report_dir / outputs.LINEAGE_GRAPH_FILE_NAME
+  try:
+    reports = show.read_reports(report_dir)
+    lineage_tables = json.loads(graph_path.read_text("utf-8"))["tables"]
+  except show.Error as e:
+    raise Error(str(e)) from e
+  except (OSError, ValueError, KeyError, TypeError) as e:
+    raise Error(f"Cannot read {graph_path}: {type(e).__name__}: {e}") from e
+  return _Inputs(report_dir, reports, lineage_tables)
+
+
+def _write_files(
+    conn: duckdb.DuckDBPyConnection,
+    staged: pathlib.Path,
+    inputs: _Inputs,
+    *,
+    db_path: pathlib.Path,
+    title: str,
+    min_group_tables: int,
+    include_store: bool,
+) -> None:
+  """Writes the pack's files to the folder `staged`."""
+  try:
+    pack_tables.build(conn, inputs.reports, inputs.lineage_tables)
+  except (KeyError, ValueError, TypeError, AttributeError) as e:
+    raise Error(
+        f"Cannot pack {db_path} with the reports in {inputs.report_dir}:"
+        f" {type(e).__name__}: {e}"
+    ) from e
+  pack_tables.write(conn, staged)
+  store_rows = (
+      _write_store(conn, staged, db_path=db_path) if include_store else None
+  )
+  data = explorer.payload(
+      conn,
+      inputs.lineage_tables,
+      title=title,
+      min_group_tables=min_group_tables,
+  )
+  explorer.write_html(staged / "explorer.html", data)
+  focus, query_rows = pack_queries.write(conn, staged)
+  (staged / "README.md").write_text(
+      _readme(
+          conn,
+          staged,
+          title=title,
+          group_views=sum(
+              view["id"].startswith("group:") for view in data["views"]
+          ),
+          min_group_tables=min_group_tables,
+          focus=focus,
+          query_rows=query_rows,
+          store_rows=store_rows,
+      ),
+      "utf-8",
+  )
+
+
+def _zip_folder(
+    folder: pathlib.Path, zip_path: pathlib.Path, name: str
+) -> None:
+  """Zips the files of `folder` to `zip_path`, under `<name>/`."""
+  with zipfile.ZipFile(zip_path, "w") as archive:
+    for path in sorted(folder.rglob("*")):
+      if path.is_file():
+        arcname = f"{name}/{path.relative_to(folder).as_posix()}"
+        compress_type = (
+            zipfile.ZIP_STORED
+            if path.suffix == ".parquet"
+            else zipfile.ZIP_DEFLATED
+        )
+        archive.write(path, arcname, compress_type=compress_type)
+
+
 def build_pack(
     lineage_config: config.LineageConfig,
     *,
@@ -315,10 +474,11 @@ def build_pack(
       has a DuckDB WAL file (`<store>.wal*`, also next to its resolved path),
       defines anything but its own base tables (a view, macro, table macro,
       sequence, index, type, column expression or other table), has another
-      schema version, or its latest stage run is missing, unfinished, or out
-      of sync with the table graph, or that stage's reports are missing,
-      unreadable or inconsistent, or `include_store` is set and the store has
-      a JSON column whose name is not a plain identifier.
+      schema version, holds rows of an older ADF dump reader, or its latest
+      stage run is missing, unfinished, or out of sync with the table graph,
+      or that stage's reports are missing, unreadable or inconsistent, or
+      `include_store` is set and the store has a JSON column whose name is not
+      a plain identifier.
     OSError: If the pack cannot be written.
     duckdb.Error: If a store table cannot be read.
   """
@@ -334,56 +494,7 @@ def build_pack(
   _check_target(target, db_path=db_path, output_dir=lineage_config.output_dir)
   _check_zip_target(zip_target, name)
   with duckdb.connect() as conn:
-    # The store's schema version and latest stage run.
-    try:
-      _attach_store(conn, db_path)
-      latest_run = conn.execute(_LATEST_RUNS_SQL).fetchone()
-    except duckdb.Error as e:
-      raise Error(f"Cannot read the store {db_path}: {e}") from e
-    if latest_run is None:
-      raise Error(f"{db_path} has no stage run; run `lineage run`")
-    stage_name, finished_at, counts_json = latest_run
-    if finished_at is None:
-      raise Error(
-          f"{db_path}: the latest {stage_name} run is unfinished; finish it"
-          " with `lineage run --resume` first"
-      )
-    if counts_json is not None:
-      try:
-        recorded = json.loads(counts_json)
-      except ValueError:
-        recorded = None
-      if isinstance(recorded, dict) and all(
-          k in recorded for k in ("table_node", "table_edge", "table_edge_via")
-      ):
-        expected = (
-            recorded["table_node"],
-            recorded["table_edge"],
-            recorded["table_edge_via"],
-        )
-        live = conn.execute(_LIVE_COUNTS_SQL).fetchone()
-        if live != expected:
-          raise Error(
-              f"{db_path}: table graph counts {live} do not match the latest"
-              f" finished {stage_name} run {expected}; run `lineage run`"
-          )
-    try:
-      stage = model.parse_stage_name(stage_name)
-    except ValueError as e:
-      raise Error(f"{db_path}: {e}") from e
-
-    # That stage's reports.
-    report_dir = (
-        lineage_config.output_dir / outputs.REPORTS_DIR_NAME / stage.value
-    )
-    graph_path = report_dir / outputs.LINEAGE_GRAPH_FILE_NAME
-    try:
-      reports = show.read_reports(report_dir)
-      lineage_tables = json.loads(graph_path.read_text("utf-8"))["tables"]
-    except show.Error as e:
-      raise Error(str(e)) from e
-    except (OSError, ValueError, KeyError, TypeError) as e:
-      raise Error(f"Cannot read {graph_path}: {type(e).__name__}: {e}") from e
+    inputs = _read_inputs(conn, lineage_config)
 
     # Build in a staging folder, then swap it and its zip in.
     out.mkdir(parents=True, exist_ok=True)
@@ -395,47 +506,16 @@ def build_pack(
           "SET temp_directory ="
           f" {pack_tables.sql_literal(str(work / 'duckdb_tmp'))}"
       )
-      try:
-        pack_tables.build(conn, reports, lineage_tables)
-      except (KeyError, ValueError, TypeError, AttributeError) as e:
-        raise Error(
-            f"Cannot pack {db_path} with the reports in {report_dir}:"
-            f" {type(e).__name__}: {e}"
-        ) from e
-      pack_tables.write(conn, staged)
-      store_rows = (
-          _write_store(conn, staged, db_path=db_path) if include_store else None
+      _write_files(
+          conn,
+          staged,
+          inputs,
+          db_path=db_path,
+          title=title,
+          min_group_tables=min_group_tables,
+          include_store=include_store,
       )
-      data = explorer.payload(
-          conn, lineage_tables, title=title, min_group_tables=min_group_tables
-      )
-      explorer.write_html(staged / "explorer.html", data)
-      focus, query_rows = pack_queries.write(conn, staged)
-      (staged / "README.md").write_text(
-          _readme(
-              conn,
-              staged,
-              title=title,
-              group_views=sum(
-                  view["id"].startswith("group:") for view in data["views"]
-              ),
-              min_group_tables=min_group_tables,
-              focus=focus,
-              query_rows=query_rows,
-              store_rows=store_rows,
-          ),
-          "utf-8",
-      )
-      with zipfile.ZipFile(staged_zip, "w") as archive:
-        for path in sorted(staged.rglob("*")):
-          if path.is_file():
-            arcname = f"{name}/{path.relative_to(staged).as_posix()}"
-            compress_type = (
-                zipfile.ZIP_STORED
-                if path.suffix == ".parquet"
-                else zipfile.ZIP_DEFLATED
-            )
-            archive.write(path, arcname, compress_type=compress_type)
+      _zip_folder(staged, staged_zip, name)
       if target.exists():
         target.rename(retired)
       if zip_target.exists():
@@ -444,9 +524,9 @@ def build_pack(
       staged_zip.rename(zip_target)
     except BaseException:
       # Restore the previous folder and zip when they were moved aside.
+      if retired.exists() and target.exists():
+        target.rename(staged)
       if retired.exists():
-        if target.exists():
-          target.rename(staged)
         retired.rename(target)
       if retired_zip.exists():
         retired_zip.replace(zip_target)

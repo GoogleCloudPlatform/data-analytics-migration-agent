@@ -565,10 +565,10 @@ payload schema reference.
     single table) or use `match.uriRegex` with a scheme and wildcard (for a
     mount or directory prefix).
 -   **Namespace Without Config:**
-    `Warning: No *.config.yaml files apply to namespace '...'`. In directory
-    mode, no shared or namespace file exists for that namespace, so its tables
-    keep their source names. Tell the user; add a shared file or
-    `{technology}/{namespace}/*.config.yaml` if the tables need mapping.
+    `Error executing build: No *.config.yaml files apply to namespace '...'`. In
+    directory mode, no shared or namespace file exists for that namespace. Add a
+    shared file or `{technology}/{namespace}/*.config.yaml` and rerun. Nothing
+    is written; exit code 1.
 -   **Invalid YAML/Regex Syntax:** If any `*.config.yaml` (or
     `tables.config.yaml`) file contains syntax errors or a regular expression
     fails RE2 parsing validations, the validator catches it, writes a semantic

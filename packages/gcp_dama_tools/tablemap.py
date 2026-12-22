@@ -1589,6 +1589,19 @@ def _global_type_conversions(config: config_parser.Config) -> dict[str, Any]:
   }
 
 
+def _missing_namespace_config_error(
+    config_dir: pathlib.Path, technology: str, namespace: str
+) -> BuildError:
+  """Returns the BuildError raised when no configs apply to `namespace`."""
+  return BuildError(
+      f"No {config_parser.CONFIG_FILE_GLOB} files apply to namespace"
+      f" '{namespace}' (none in '{config_dir / technology}' or"
+      f" '{config_dir / technology / namespace}'). Add a shared"
+      f" {config_parser.CONFIG_FILE_GLOB} file or per-namespace"
+      f" {config_parser.CONFIG_FILE_GLOB} before building mappings."
+  )
+
+
 @dataclasses.dataclass
 class _ConfigResolver:
   """Resolves and caches `config_parser.Config` and type conversions per namespace."""
@@ -1624,14 +1637,9 @@ class _ConfigResolver:
           self.config_dir, self.technology, namespace
       )
     else:
-      sys.stderr.write(
-          f"Warning: No {config_parser.CONFIG_FILE_GLOB} files apply to"
-          f" namespace '{namespace}' (none in"
-          f" '{self.config_dir / self.technology}' or"
-          f" '{self.config_dir / self.technology / namespace}'); its tables"
-          " keep their source names.\n"
+      raise _missing_namespace_config_error(
+          self.config_dir, self.technology, namespace
       )
-      loaded = config_parser.Config()
     result = (loaded, _global_type_conversions(loaded))
     self.cache[namespace] = result
     return result
@@ -1668,7 +1676,8 @@ def _compile_mappings(
     namespace directory.
 
   Raises:
-    BuildError: If a record has no namespace or two tables clean to one path.
+    BuildError: If a record has no namespace, no config applies to a namespace
+      in directory mode, or two tables clean to one path.
     ValueError: If a record cannot be compiled.
   """
   by_namespace: collections.defaultdict[
@@ -1813,11 +1822,27 @@ def _validate_all_configs_in_dir(
       config_dir, technology, namespace
   )
   if not yaml_files:
+    if namespace is not None and _discover_all_tech_config_files(
+        config_dir, technology
+    ):
+      raise _missing_namespace_config_error(config_dir, technology, namespace)
     config_parser.load_config_dir(config_dir, technology, namespace)
     return
   for cfg_path in yaml_files:
     cfg = config_parser.load_config_file(cfg_path)
     _warn_schemeless_uri_matches(cfg, cfg_path)
+
+
+def _warn_ignored_root_config(
+    config_file: pathlib.Path, tech_dir: pathlib.Path
+) -> None:
+  """Warns that `config_file` is ignored because directory configs exist."""
+  sys.stderr.write(
+      f"Warning: Ignoring '{config_file}' because"
+      f" {config_parser.CONFIG_FILE_GLOB} files exist under"
+      f" '{tech_dir}'. Move its rules into that"
+      " directory (or delete it) to keep a single configuration layout.\n"
+  )
 
 
 def _warn_schemeless_uri_matches(
@@ -1866,12 +1891,7 @@ def _resolve_config_source(
 
   if chosen_dir is not None:
     if not args.config and not args.config_dir and paths.config_file.is_file():
-      sys.stderr.write(
-          f"Warning: Ignoring '{paths.config_file}' because"
-          f" {config_parser.CONFIG_FILE_GLOB} files exist under"
-          f" '{chosen_dir / args.technology}'. Move its rules into that"
-          " directory (or delete it) to keep a single configuration layout.\n"
-      )
+      _warn_ignored_root_config(paths.config_file, chosen_dir / args.technology)
     _validate_all_configs_in_dir(chosen_dir, args.technology, args.namespace)
     return _ConfigResolver(technology=args.technology, config_dir=chosen_dir)
 
@@ -2094,22 +2114,62 @@ def _check_snowflake_dump_account(
   return False
 
 
+def _check_snowflake_namespace_configs(
+    config_dir: pathlib.Path,
+    namespace: str,
+    *,
+    has_dir_configs: bool | None = None,
+) -> None:
+  """Fails closed when directory mode has configs, none for `namespace`."""
+  if config_parser.discover_config_files(config_dir, "snowflake", namespace):
+    return
+  if has_dir_configs is None:
+    has_dir_configs = bool(
+        _discover_all_tech_config_files(config_dir, "snowflake")
+    )
+  if has_dir_configs:
+    raise _missing_namespace_config_error(config_dir, "snowflake", namespace)
+
+
 def _resolve_snowflake_config_paths(
     args: argparse.Namespace,
     project_root: pathlib.Path,
     namespace: str,
 ) -> tuple[pathlib.Path | None, pathlib.Path | None]:
-  """Resolves `(config_dir, config_file)` for a Snowflake BQMS build."""
+  """Resolves `(config_dir, config_file)` for a Snowflake BQMS build.
+
+  Args:
+    args: Parsed command-line arguments for `build`.
+    project_root: Resolved migration project root directory.
+    namespace: Normalized target Snowflake namespace.
+
+  Returns:
+    `(config_dir, config_file)` with at most one non-None entry, or
+    `(None, None)` when non-directory mode has no config files.
+
+  Raises:
+    BuildError: If directory mode is active (any `*.config.yaml` exists under
+      `<config_dir>/snowflake/`) and no config file applies to `namespace`.
+  """
   if args.config:
-    return None, pathlib.Path(args.config)
+    cfg_path = pathlib.Path(args.config)
+    if cfg_path.is_dir():
+      _check_snowflake_namespace_configs(cfg_path, namespace)
+      return cfg_path, None
+    return None, cfg_path
   if args.config_dir:
-    return pathlib.Path(args.config_dir), None
+    cfg_dir = pathlib.Path(args.config_dir)
+    _check_snowflake_namespace_configs(cfg_dir, namespace)
+    return cfg_dir, None
   default_cfg_dir = project_root / _DEFAULT_CONFIG_DIR
-  if config_parser.discover_config_files(
-      default_cfg_dir, "snowflake", namespace
-  ):
-    return default_cfg_dir, None
   default_cfg_file = project_root / _DEFAULT_CONFIG_FILE
+  if _discover_all_tech_config_files(default_cfg_dir, "snowflake"):
+    if default_cfg_file.is_file():
+      _warn_ignored_root_config(default_cfg_file, default_cfg_dir / "snowflake")
+    _check_snowflake_namespace_configs(
+        default_cfg_dir, namespace, has_dir_configs=True
+    )
+    return default_cfg_dir, None
   if default_cfg_file.is_file():
     return None, default_cfg_file
   return None, None

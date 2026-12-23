@@ -37,8 +37,7 @@ read and follow the instructions in
     authenticating profiles, or altering configurations).
 -   **Never Print Credential Files or Environment Secrets**: Never read, print,
     or partially filter credential files (`~/.databrickscfg`,
-    `$DATABRICKS_CONFIG_FILE`,
-    `~/.config/gcloud/application_default_credentials.json`,
+    `$DATABRICKS_CONFIG_FILE`, `~/.config/gcloud/`, `${CLOUDSDK_CONFIG}/`,
     `$GOOGLE_APPLICATION_CREDENTIALS`) or environment secrets (`env`,
     `printenv`, `set`, `echo $VAR`)—not even with `grep -v token`, `sed`, `awk`,
     or `head`, because service principal profiles hold `client_secret`
@@ -140,8 +139,25 @@ credentials:
     When no profile is requested and none is listed, `DATABRICKS_HOST` and
     `DATABRICKS_TOKEN` together are a WARN; anything else fails (including a
     requested profile that is missing).
-7.  **GCP Application Default Credentials (ADC)**: Valid GCP credentials for
-    BigQuery/Cloud Storage access.
+7.  **GCP Application Default Credentials (ADC)**: Existing readable, non-empty
+    regular ADC file (without parsing JSON), resolved without fallback between
+    paths in order: `GOOGLE_APPLICATION_CREDENTIALS` (empty treated as unset,
+    matching the SDKs),
+    `${CLOUDSDK_CONFIG}/application_default_credentials.json`, or
+    `~/.config/gcloud/application_default_credentials.json`. A set-but-empty
+    `CLOUDSDK_CONFIG=""` fails closed without falling back to `HOME`, because
+    Python `google-auth` resolves `./application_default_credentials.json` and
+    Java `google-auth-library-java` resolves
+    `/application_default_credentials.json`. When `CLOUDSDK_CONFIG` supplies a
+    valid ADC file that is distinct from
+    `~/.config/gcloud/application_default_credentials.json` (checked by
+    filesystem identity `-ef`, or when `HOME` is unset or empty) and
+    `GOOGLE_APPLICATION_CREDENTIALS` is unset or empty, this check emits `WARN`
+    with `GOOGLE_APPLICATION_CREDENTIALS` remediation because Go libraries used
+    by Terraform ignore `CLOUDSDK_CONFIG` and may use different credentials or
+    fail to authenticate; export `GOOGLE_APPLICATION_CREDENTIALS` pointing to
+    the ADC file so Python, Java, and Go (Terraform) all use the same ADC file.
+    An active `gcloud` account alone fails when no valid ADC file is found.
 8.  **Workspace Structure (Optional)**: Directory hierarchy verification when
     `--workspace_dir` is supplied.
 9.  **Validation Configs**: `validation-config*.yaml` files under the workspace

@@ -462,40 +462,150 @@ check_databricks_auth() {
 
 check_gcp_adc() {
   local adc_file=""
+  local adc_source=""
+  local display_adc_file=""
+  local cloudsdk_empty=0
   if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
     adc_file="$GOOGLE_APPLICATION_CREDENTIALS"
-  else
-    adc_file="${HOME:-}/.config/gcloud/application_default_credentials.json"
+    adc_source="GOOGLE_APPLICATION_CREDENTIALS"
+    display_adc_file='$GOOGLE_APPLICATION_CREDENTIALS'
+  elif [[ -n "${CLOUDSDK_CONFIG+x}" && -z "$CLOUDSDK_CONFIG" ]]; then
+    cloudsdk_empty=1
+    adc_source="CLOUDSDK_CONFIG"
+  elif [[ -n "${CLOUDSDK_CONFIG:-}" ]]; then
+    adc_file="${CLOUDSDK_CONFIG%/}/application_default_credentials.json"
+    adc_source="CLOUDSDK_CONFIG"
+    display_adc_file='$CLOUDSDK_CONFIG/application_default_credentials.json'
+  elif [[ -n "${HOME:-}" ]]; then
+    adc_file="${HOME%/}/.config/gcloud/application_default_credentials.json"
+    adc_source="HOME"
+    display_adc_file='~/.config/gcloud/application_default_credentials.json'
   fi
 
   local has_adc=0
-  if [[ -f "$adc_file" ]]; then
+  if [[ -n "$adc_file" && -f "$adc_file" &&
+    -r "$adc_file" && -s "$adc_file" ]]; then
     has_adc=1
   fi
 
   local account=""
-  if command -v gcloud >/dev/null 2>&1; then
-    local raw_account
-    raw_account="$(gcloud config get-value account 2>/dev/null || true)"
-    if [[ "$raw_account" != "(unset)" && -n "$raw_account" ]]; then
-      account="$raw_account"
+  local gcloud_cfg_dir=""
+  if [[ -n "${CLOUDSDK_CONFIG:-}" ]]; then
+    gcloud_cfg_dir="$CLOUDSDK_CONFIG"
+  elif [[ -z "${CLOUDSDK_CONFIG+x}" && -n "${HOME:-}" ]]; then
+    gcloud_cfg_dir="${HOME%/}/.config/gcloud"
+  fi
+  if command -v gcloud >/dev/null 2>&1 &&
+    [[ -n "$gcloud_cfg_dir" && -d "$gcloud_cfg_dir" ]]; then
+    local raw_account=""
+    local acct_re='^[A-Za-z0-9][A-Za-z0-9._%+-]*'
+    acct_re+='@[A-Za-z0-9.-]+\.[A-Za-z0-9-]{2,}$'
+    if raw_account="$(
+      CLOUDSDK_CORE_DISABLE_PROMPTS=1 \
+      CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1 \
+      CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true \
+        gcloud config get-value account </dev/null 2>/dev/null
+    )"; then
+      local LC_ALL=C
+      if [[ "${#raw_account}" -le 254 &&
+        "$raw_account" != *$'\n'* &&
+        "$raw_account" =~ $acct_re ]]; then
+        account="$raw_account"
+      fi
     fi
   fi
 
-  if [[ $has_adc -eq 1 && -n "$account" ]]; then
-    add_check_result "gcp_adc_credentials" "PASS" \
-      "GCP Application Default Credentials file found at $adc_file and active gcloud account set ($account)." ""
-  elif [[ $has_adc -eq 1 ]]; then
-    add_check_result "gcp_adc_credentials" "PASS" \
-      "GCP Application Default Credentials file found at $adc_file." ""
-  elif [[ -n "$account" ]]; then
-    add_check_result "gcp_adc_credentials" "PASS" \
-      "Active gcloud account configured ($account)." ""
-  else
-    local rem="Run 'gcloud auth application-default login' and 'gcloud auth login' to authenticate GCP environment."
-    add_check_result "gcp_adc_credentials" "FAIL" \
-      "GCP Application Default Credentials file ($adc_file) missing and no active gcloud account detected." "$rem"
+  if [[ $has_adc -eq 1 ]]; then
+    local pass_detail="GCP Application Default Credentials file"
+    if [[ "$adc_source" == "HOME" ]]; then
+      pass_detail+=" found at $display_adc_file"
+    else
+      pass_detail+=" found via $display_adc_file"
+    fi
+    if [[ -n "$account" ]]; then
+      pass_detail+=" and active gcloud account set ($account)"
+    fi
+    pass_detail+="."
+    local default_home_adc=""
+    if [[ -n "${HOME:-}" ]]; then
+      default_home_adc="${HOME%/}/.config/gcloud"
+      default_home_adc+="/application_default_credentials.json"
+    fi
+    if [[ "$adc_source" == "CLOUDSDK_CONFIG" ]] &&
+      { [[ -z "$default_home_adc" ]] ||
+        [[ ! "$adc_file" -ef "$default_home_adc" ]]; }; then
+      local tf_note=" Go libraries used by Terraform ignore CLOUDSDK_CONFIG"
+      tf_note+=" and may use different credentials or fail to authenticate."
+      local export_cmd
+      export_cmd='adc_dir="$(CDPATH= cd -- "${CLOUDSDK_CONFIG:?}" >/dev/null'
+      export_cmd+=' && pwd -P)" && export GOOGLE_APPLICATION_CREDENTIALS='
+      export_cmd+='"${adc_dir%/}/application_default_credentials.json"'
+      local warn_rem="Run '${export_cmd}' so Python, Java, and"
+      warn_rem+=" Go (Terraform) all use the same ADC file."
+      add_check_result "gcp_adc_credentials" "WARN" \
+        "${pass_detail}${tf_note}" "$warn_rem"
+      return
+    fi
+    add_check_result "gcp_adc_credentials" "PASS" "$pass_detail" ""
+    return
   fi
+
+  local adc_state="missing"
+  if [[ -n "$adc_file" && -e "$adc_file" ]]; then
+    adc_state="empty, unreadable, or not a regular file"
+  fi
+
+  local account_detail="and no active gcloud account detected."
+  local login_suffix=", and run 'gcloud auth login'"
+  if [[ -n "$account" ]]; then
+    account_detail="active gcloud account ($account) alone does not"
+    account_detail+=" satisfy ADC."
+    login_suffix=""
+  fi
+
+  local details=""
+  local rem=""
+  if [[ "$adc_source" == "GOOGLE_APPLICATION_CREDENTIALS" ]]; then
+    details="GOOGLE_APPLICATION_CREDENTIALS is $adc_state"
+    rem="Update GOOGLE_APPLICATION_CREDENTIALS to point to an existing"
+    rem+=" readable non-empty ADC JSON file, or unset"
+    rem+=" GOOGLE_APPLICATION_CREDENTIALS before running"
+    rem+=" 'gcloud auth application-default login'${login_suffix}."
+  elif [[ $cloudsdk_empty -eq 1 ]]; then
+    details="CLOUDSDK_CONFIG is set but empty"
+    details+=" (Python google-auth resolves"
+    details+=" ./application_default_credentials.json in the current"
+    details+=" directory and Java google-auth-library-java resolves"
+    details+=" /application_default_credentials.json instead of"
+    details+=" ~/.config/gcloud/application_default_credentials.json)"
+    rem="Run 'unset CLOUDSDK_CONFIG' before running"
+    rem+=" 'gcloud auth application-default login'${login_suffix}, or set"
+    rem+=" GOOGLE_APPLICATION_CREDENTIALS to an existing readable"
+    rem+=" non-empty ADC JSON file."
+  elif [[ -z "$adc_file" ]]; then
+    details="No GCP Application Default Credentials path could be resolved"
+    details+=" (GOOGLE_APPLICATION_CREDENTIALS, CLOUDSDK_CONFIG, and HOME"
+    details+=" are unset or empty)"
+    rem="Set GOOGLE_APPLICATION_CREDENTIALS to an existing readable"
+    rem+=" non-empty ADC JSON file, or set CLOUDSDK_CONFIG or HOME and run"
+    rem+=" 'gcloud auth application-default login'${login_suffix}."
+  else
+    local adc_login_hint=""
+    if [[ "$adc_source" == "CLOUDSDK_CONFIG" ]]; then
+      adc_login_hint=" (or verify CLOUDSDK_CONFIG)"
+    fi
+    details="GCP Application Default Credentials file ($display_adc_file)"
+    details+=" is $adc_state"
+    rem="Run 'gcloud auth application-default login'${adc_login_hint}"
+    rem+=" to configure Application Default Credentials${login_suffix}."
+  fi
+
+  if [[ -n "$account" ]]; then
+    details="${details}; ${account_detail}"
+  else
+    details="${details} ${account_detail}"
+  fi
+  add_check_result "gcp_adc_credentials" "FAIL" "$details" "$rem"
 }
 
 check_workspace_dir() {

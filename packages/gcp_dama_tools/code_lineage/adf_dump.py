@@ -45,7 +45,9 @@ import zlib
 
 from . import json_values  # Relative imports for standalone package execution.
 
-READER_VERSION = "4"
+# Version 5: S0 also purges S4's code and mount locations, so stores that
+# version 4 upgraded lose the S4 rows it kept.
+READER_VERSION = "5"
 MAX_WARNINGS = 100
 # Uncompressed bytes per zip member and in total (not parsed-record memory).
 MAX_MEMBER_BYTES = 8 * 1024 * 1024 * 1024

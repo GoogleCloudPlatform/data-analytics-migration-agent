@@ -301,6 +301,8 @@ GROUP BY src_id, dst_id, edge_kind, path_id
 """
 
 _S0 = model.StageName.S0_SKELETON.value
+_S2 = model.StageName.S2_STATIC_BINDING.value
+_S4 = model.StageName.S4_DATASET_MATCHING.value
 _ADF_NODE_KINDS_SQL = (
     f"'{model.NodeKind.ADF_PIPELINE.value}',"
     f" '{model.NodeKind.ADF_ACTIVITY.value}'"
@@ -316,8 +318,27 @@ _DELETE_OLDER_ADF_UNITS_SQL = f"""
     WHERE stage = '{_S0}' AND unit_id IN ({_OLDER_ADF_UNITS_SQL})
     RETURNING unit_id
 """
-# Adds to the purge table the Datasets that S2 created and that purged
-# evidence points at or from, e.g. a table named by a bound ADF value.
+_HAS_QUEUED_ROWS_SQL = f"SELECT EXISTS (SELECT 1 FROM {_OLDER_ADF_TABLE})"
+# Adds to the purge table every S4 code and mount location (`ddl` and `mount`
+# sources, any status): S4 may have built it from an older reader's value, and
+# writes it again. A NULL owner keeps S2 completions out of the purge.
+_ADD_PURGED_S4_LOCATIONS_SQL = f"""
+    INSERT INTO {_OLDER_ADF_TABLE} (row_kind, row_key, owner)
+    SELECT 'evidence', evidence_id, NULL FROM evidence
+    WHERE stage = '{_S4}'
+      AND edge_kind = '{model.EdgeKind.LOCATED_AT.value}'
+      AND kind = '{model.EvidenceKind.LITERAL.value}'
+"""
+_TEMPLATES_WITH_CANDIDATES_SQL = f"""
+    SELECT id FROM node
+    WHERE kind = '{model.NodeKind.TEMPLATE.value}'
+      AND json_exists(attrs, '$.candidates')
+    ORDER BY id
+"""
+_DELETE_S4_UNITS_SQL = f"DELETE FROM stage_unit WHERE stage = '{_S4}'"
+# Adds to the purge table the Datasets that S2 or S4 created and that purged
+# evidence points at or from, e.g. a table named by a bound ADF value or the
+# `path:` Dataset of a bound DDL `LOCATION`.
 _ADD_PURGED_DATASETS_SQL = f"""
     INSERT INTO {_OLDER_ADF_TABLE} (row_kind, row_key, owner)
     WITH endpoint AS (
@@ -328,7 +349,7 @@ _ADD_PURGED_DATASETS_SQL = f"""
     )
     SELECT DISTINCT 'dataset', d.id, NULL FROM node AS d JOIN endpoint USING (id)
     WHERE d.kind = '{model.NodeKind.DATASET.value}'
-      AND d.created_stage = '{model.StageName.S2_STATIC_BINDING.value}'
+      AND d.created_stage IN ('{_S2}', '{_S4}')
 """
 # Deletes the S2 completions of every path from an entry of a purged owner. S2
 # completes only an entry's own path, also when the evidence lies on a `%run`
@@ -428,7 +449,8 @@ def older_adf_owners_sql(table_ref: str) -> str:
   `adf:` entry of its path, else by its `src_id`'s owner. An owner is current
   when it has S0 `stage_unit` rows and each has `content_hash` `$1`, the reader
   version; else (no row, or a row with NULL or another version) it is older.
-  Human evidence is never listed.
+  Human evidence is never listed. S4 locations have no owner: the purge of an
+  owner's rows deletes them too.
 
   Args:
     table_ref: How the query reads each table, with `{table}` in place of its
@@ -503,10 +525,11 @@ class AdfPurge:
   """What `GraphStore.purge_older_adf_rows` deleted.
 
   Attributes:
-    evidence_deleted: The number of evidence rows deleted.
+    evidence_deleted: The number of evidence rows deleted, S4 locations
+      included.
     units: The `adf:<factory>` units whose S0 completions were deleted.
     nodes_deleted: The number of ADF, derived DLT unit and Dataset nodes
-      deleted.
+      deleted, S4 Datasets included.
   """
 
   evidence_deleted: int
@@ -1329,13 +1352,14 @@ class GraphStore:
     """Deletes the ADF rows that an older ADF dump reader wrote.
 
     In one transaction: the evidence and nodes that `older_adf_owners_sql`
-    lists, the Datasets that S2 created and that only deleted evidence named,
-    the S2 completions of the paths from those owners' entries, every S0
-    completion of an `adf:` unit with a completion whose `content_hash` is not
-    `reader_version` (NULL included), then, if anything was deleted, every
-    edge, re-derived from the remaining evidence as by `derive_edges`, and the
-    table graph, emptied until a stage run rebuilds it, and the stage snapshots
-    (see `_delete_snapshots`).
+    lists and, if it lists any, S4's code and mount locations and template
+    candidates (see `_purge_s4_outputs`), the Datasets that S2 or S4 created
+    and that only deleted evidence named, the S2 completions of the paths
+    from those owners' entries, every S0 completion of an `adf:` unit with a
+    completion whose `content_hash` is not `reader_version` (NULL included),
+    then, if anything was deleted, every edge, re-derived from the remaining
+    evidence as by `derive_edges`, and the table graph, emptied until a stage
+    run rebuilds it, and the stage snapshots (see `_delete_snapshots`).
 
     Args:
       reader_version: The current `adf_dump.READER_VERSION`.
@@ -1349,6 +1373,9 @@ class GraphStore:
           f"CREATE OR REPLACE TEMP TABLE {_OLDER_ADF_TABLE} AS {owners_sql}",
           [reader_version],
       )
+      rows = self._conn.execute(_HAS_QUEUED_ROWS_SQL).fetchall()
+      if rows[0][0]:
+        self._purge_s4_outputs()
       self._conn.execute(_ADD_PURGED_DATASETS_SQL)
       ((evidence_deleted,),) = self._conn.execute(
           _DELETE_PURGED_EVIDENCE_SQL
@@ -1374,6 +1401,26 @@ class GraphStore:
         # Before the commit: if it fails, the next S0 purges and retries it.
         self._delete_snapshots()
     return purge
+
+  def _purge_s4_outputs(self) -> None:
+    """Queues S4's literal `LOCATED_AT` rows and drops its derived state.
+
+    In the purge's transaction: adds every S4 code and mount location to the
+    purge table, drops each Template's `candidates` attr and deletes every S4
+    completion, so S4 writes them again from the current reader's values.
+    """
+    self._conn.execute(_ADD_PURGED_S4_LOCATIONS_SQL)
+    templates = self._conn.execute(_TEMPLATES_WITH_CANDIDATES_SQL).fetchall()
+    self._write_nodes(
+        model.Node(
+            id=template_id,
+            kind=model.NodeKind.TEMPLATE,
+            created_stage=_S4,
+            attrs={"candidates": None},  # None drops the key.
+        )
+        for (template_id,) in templates
+    )
+    self._conn.execute(_DELETE_S4_UNITS_SQL)
 
   def _delete_snapshots(self) -> None:
     """Deletes the files `snapshot` writes, and each stage folder it empties.

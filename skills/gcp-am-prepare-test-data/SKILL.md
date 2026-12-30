@@ -59,8 +59,13 @@ Python environments and dependencies are managed using
 [`uv`](https://github.com/astral-sh/uv). The generator script contains inline
 PEP 723 dependency metadata (`pydantic`, `pyyaml`, `pyarrow`,
 `google-cloud-bigquery`, `databricks-sql-connector`, `databricks-sdk`), allowing
-`uv` to automatically provision an isolated virtual environment and resolve
-dependencies on the fly without manual virtualenv management or `pip install`.
+`uv` to automatically provision an isolated virtual environment without manual
+virtualenv management or `pip install`. Each script ships with a lock file next
+to it (`scripts/datagen.py.lock`, `assets/inspect_parquet.py.lock`).
+`uv run --locked` installs exactly the versions and SHA-256 hashes in that lock,
+and stops with an error instead of resolving new versions when the lock does not
+match the script. This needs `uv` 0.11.4 or later; older versions resolve
+floating versions when the lock is missing.
 
 Ensure `uv` is installed:
 
@@ -297,7 +302,7 @@ databases.
 #### 3a. Generate local Parquet files
 
 ```bash
-uv run scripts/datagen.py generate --config datagen.yaml
+uv run --locked scripts/datagen.py generate --config datagen.yaml
 ```
 
 #### 3b. Inspect generated Parquet files in `./output/test_data`
@@ -332,10 +337,10 @@ Run it against the output directory or an individual table file:
 
 ```bash
 # Inspect all generated tables in the output directory
-uv run assets/inspect_parquet.py ./output/test_data
+uv run --locked assets/inspect_parquet.py ./output/test_data
 
 # Or inspect a specific table file with custom sample row count
-uv run assets/inspect_parquet.py ./output/test_data/<table_name>.parquet --sample-rows 5
+uv run --locked assets/inspect_parquet.py ./output/test_data/<table_name>.parquet --sample-rows 5
 ```
 
 #### 3c. Dry run the load
@@ -345,7 +350,7 @@ uv run assets/inspect_parquet.py ./output/test_data/<table_name>.parquet --sampl
 export DATABRICKS_HTTP_PATH="/sql/1.0/warehouses/<warehouse-id>"
 
 # Pass --gcp-environment <gcp-dev-environment> if gcp/environments.yaml has multiple development environments
-uv run scripts/datagen.py load --config datagen.yaml --dir ./output/test_data --environment <dev-environment> --environments-file source/environments.yaml --dry-run
+uv run --locked scripts/datagen.py load --config datagen.yaml --dir ./output/test_data --environment <dev-environment> --environments-file source/environments.yaml --dry-run
 ```
 
 The loader checks the destinations, prints a `Load plan:` with the actual row
@@ -368,7 +373,7 @@ After the user approves, run the same command with `--yes` in place of
 `--dry-run`:
 
 ```bash
-uv run scripts/datagen.py load --config datagen.yaml --dir ./output/test_data --environment <dev-environment> --environments-file source/environments.yaml --yes
+uv run --locked scripts/datagen.py load --config datagen.yaml --dir ./output/test_data --environment <dev-environment> --environments-file source/environments.yaml --yes
 ```
 
 If `datagen.yaml`, the generated files, or the target changed after the
@@ -390,10 +395,10 @@ row counts without generating Parquet files until `--yes` is run):
 
 ```bash
 # Dry run:
-uv run scripts/datagen.py generate --config datagen.yaml --load --environment <dev-environment> --environments-file source/environments.yaml --dry-run
+uv run --locked scripts/datagen.py generate --config datagen.yaml --load --environment <dev-environment> --environments-file source/environments.yaml --dry-run
 
 # After explicit user approval:
-uv run scripts/datagen.py generate --config datagen.yaml --load --environment <dev-environment> --environments-file source/environments.yaml --yes
+uv run --locked scripts/datagen.py generate --config datagen.yaml --load --environment <dev-environment> --environments-file source/environments.yaml --yes
 ```
 
 --------------------------------------------------------------------------------
@@ -430,6 +435,15 @@ run validate migration/validation-config-bronze.yaml
     inspect → `load --dry-run` → `load --yes` workflow so generation issues are
     caught before requesting approval.
 -   A missing `DATABRICKS_HTTP_PATH` stops the load before anything is written.
+-   If `uv run --locked` fails (for example, because the lock does not match the
+    script), stop and show the error to the user. Do not drop `--locked`, run
+    `uv lock`, or edit the `.lock` file: the lock pins vetted, hashed dependency
+    versions, and resolving again bypasses them. Ambient uv settings (a
+    `uv.toml`, an enclosing `pyproject.toml`, or `UV_*` variables such as
+    `UV_FROZEN=1`, `UV_CONFIG_FILE`, `exclude-newer`, `prerelease` or
+    `resolution`) can make it fail even when the lock matches; then suggest
+    retrying with `UV_NO_CONFIG=1` (plus `UV_SYSTEM_CERTS=1` if needed) and the
+    conflicting `UV_*` variables unset, still with `--locked`.
 -   `--gcp-environment` is optional and defaults to the single
     `development: true` environment in `gcp/environments.yaml` (even if its name
     differs from `--environment`). `--gcp-environments-file` defaults to

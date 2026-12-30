@@ -33,8 +33,9 @@
       [--out DIR] [--name NAME] [--title TEXT] [--min-group-tables N]
       [--include-store]
 
-Runs as a plain script (`uv run path/to/code_lineage/lineage.py run ...`) and
-as the `gcp-dama-code-lineage` console script of `gcp-dama-tools[lineage]`. The
+Runs as a plain script (`uv run --locked path/to/code_lineage/lineage.py run
+...`, which installs the versions pinned in `lineage.py.lock`) and as the
+`gcp-dama-code-lineage` console script of `gcp-dama-tools[lineage]`. The
 summary of each lineage stage (its store snapshot and resolution report) goes
 to stdout and logs go to stderr. Exit codes: 0 when every selected lineage
 stage finished, 1 when one failed, 2 for a usage or config error.

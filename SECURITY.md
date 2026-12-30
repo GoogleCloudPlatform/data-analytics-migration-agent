@@ -16,7 +16,10 @@ This repository monitors third-party Python package dependencies using:
     notifications are enabled on GitHub without automated dependency-update pull
     request bots.
 -   **OSV-Scanner CI:** Automated OSV-Scanner workflows scan
-    `packages/*/uv.lock` for known vulnerabilities across all Python packages.
+    `packages/*/uv.lock` for known vulnerabilities across all Python packages,
+    and the `<script>.lock` files of the standalone PEP 723 scripts
+    (`packages/gcp_dama_tools/code_lineage/lineage.py.lock` and the
+    `skills/gcp-am-prepare-test-data` script locks).
 
 Confirmed dependency updates and security fixes are landed through Google's
 internal source of truth and synchronized back to this repository.

@@ -267,6 +267,27 @@ floating versions from public registries at runtime:
     `uv pip install --require-hashes -r <requirements.txt>` (or
     `pip install --require-hashes -r <requirements.txt>`), and install locally
     built, checksum-verified first-party wheels separately with `--no-deps`.
+-   **Standalone scripts (PEP 723)**:
+    `packages/gcp_dama_tools/code_lineage/lineage.py` and the
+    `gcp-am-prepare-test-data` scripts declare their dependencies inline and
+    ship a `<script>.lock` next to each script. `uv run --locked <script>`
+    installs the exact versions and SHA-256 hashes of that lock from PyPI, and
+    stops instead of resolving new versions when the lock does not match the
+    script. This needs `uv` 0.11.4 or later; older versions resolve floating
+    versions when the lock is missing. The lock records direct
+    `files.pythonhosted.org` URLs, so `UV_INDEX_URL`, `UV_DEFAULT_INDEX` and
+    `UV_FIND_LINKS` (even with `--no-index`) do not redirect these downloads.
+    For an enterprise PyPI mirror or an offline vetted wheelhouse
+    (`UV_FIND_LINKS` with `--no-index`), export the hashed requirements with `uv
+    export --frozen --script <script> --format requirements.txt -o
+    <requirements.txt>`, install them into a virtual environment with
+    `uv pip install --require-hashes -r <requirements.txt>`, and run the script
+    with that environment's `python`. Ambient uv settings (a `uv.toml`, an
+    enclosing `pyproject.toml`, or `UV_*` variables such as `UV_FROZEN=1`,
+    `UV_CONFIG_FILE`, `exclude-newer`, `prerelease` or `resolution`) can make
+    `uv run --locked` fail even when the lock matches; retry with
+    `UV_NO_CONFIG=1` (plus `UV_SYSTEM_CERTS=1` if needed) and the conflicting
+    `UV_*` variables unset, still with `--locked`.
 -   **Plugin and skill installation (Claude Code, Antigravity, Cursor, Codex,
     `plugins` CLI, `skills.sh`)**: Avoid floating branch, `npx plugins add`, or
     `npx skills add` installs in locked-down environments. Instead, clone this

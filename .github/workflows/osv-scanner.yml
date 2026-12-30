@@ -33,3 +33,6 @@ jobs:
         --lockfile=uv.lock:./packages/gcp_spark_utils/uv.lock
         --lockfile=uv.lock:./packages/gcp_dama_tools/uv.lock
         --lockfile=uv.lock:./packages/dbx_dumper/uv.lock
+        --lockfile=uv.lock:./packages/gcp_dama_tools/code_lineage/lineage.py.lock
+        --lockfile=uv.lock:./skills/gcp-am-prepare-test-data/scripts/datagen.py.lock
+        --lockfile=uv.lock:./skills/gcp-am-prepare-test-data/assets/inspect_parquet.py.lock

@@ -1,8 +1,8 @@
 # Support Policy
 
-The Google Cloud Data Analytics Migration Agent operates under a **Three-Layer,
-Two-Tier Hybrid** model that separates open-source client tooling from managed
-Google Cloud services and enterprise support boundaries:
+The Data Analytics Migration Agent operates under a **Three-Layer, Two-Tier
+Hybrid** model that separates open-source client tooling from managed Google
+Cloud services and enterprise support boundaries:
 
 -   **Layer 1 (Open-Source Client Code & Skills — Apache-2.0):** The Agent
     Skills, reference pattern cards, helper scripts, and three Python packages

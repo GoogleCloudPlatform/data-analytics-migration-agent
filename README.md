@@ -1,11 +1,11 @@
-# Google Cloud Data Analytics Migration Agent
+# Data Analytics Migration Agent
 
 > **Note:** This plugin, its skills, and companion packages are in **Preview**.
 
-The Google Cloud Data Analytics Migration Agent plugin is an open-source
-collection of Agent Skills and companion Python packages that accelerate
-Databricks-to-Google Cloud migrations across BigQuery, Managed Service for
-Apache Spark, Cloud Composer, and Lakehouse Runtime Catalog.
+The Data Analytics Migration Agent plugin is an open-source collection of Agent
+Skills and companion Python packages that accelerate Databricks-to-Google Cloud
+migrations across BigQuery, Managed Service for Apache Spark, Cloud Composer,
+and Lakehouse Runtime Catalog.
 
 Describe a migration step in plain language inside your coding agent to discover
 source catalog metadata and lineage, map schemas and storage paths, translate
@@ -39,8 +39,10 @@ migrated tables against BigQuery.
 ## Installation
 
 Install the full multi-harness plugin (all 21 skills and plugin hooks) into your
-coding agent, or install individual skills via `npx skills add`. For pinned
-release tags, commit SHAs, or internal mirrors across any harness below, see
+coding agent using a harness command below or `npx plugins add`, or install
+individual skills (without plugin metadata or hooks) via `npx skills add`. For
+pinned release tags, commit SHAs, or internal mirrors across any harness below,
+see
 [Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
 
 <details>
@@ -71,10 +73,10 @@ Add the plugin repository URL in Cursor's plugin configuration:
 https://github.com/GoogleCloudPlatform/data-analytics-migration-agent
 ```
 
-Or install the skills directly into your workspace using `skills.sh`:
+Or install the plugin using `npx plugins add`:
 
 ```bash
-npx skills add GoogleCloudPlatform/data-analytics-migration-agent
+npx plugins add GoogleCloudPlatform/data-analytics-migration-agent --target cursor
 ```
 
 For pinned release tags, commit SHAs, or internal mirrors, see
@@ -93,9 +95,26 @@ codex plugin add data-analytics-migration-agent@data-analytics-migration-agent
 </details>
 
 <details>
-<summary><b>skills.sh (npx skills add)</b></summary>
+<summary><b>plugins CLI (npx plugins add)</b></summary>
 
-Install all skills or select individual skills from the repository:
+Install the plugin using the third-party `plugins` npm CLI (defaults to all
+auto-detected supported coding agents in user scope, or pass `--target <agent>`
+to select one):
+
+```bash
+npx plugins add GoogleCloudPlatform/data-analytics-migration-agent
+```
+
+For pinned release tags, commit SHAs, or internal mirrors, see
+[Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
+
+</details>
+
+<details>
+<summary><b>skills.sh (npx skills add, skills only)</b></summary>
+
+Install all skills or select individual skills from the repository without
+plugin metadata or hooks:
 
 ```bash
 npx skills add GoogleCloudPlatform/data-analytics-migration-agent
@@ -103,6 +122,19 @@ npx skills add GoogleCloudPlatform/data-analytics-migration-agent
 
 For pinned release tags, commit SHAs, or internal mirrors, see
 [Pinning and mirroring external downloads](#pinning-and-mirroring-external-downloads).
+
+</details>
+
+<details>
+<summary><b>Any Agent Plugins–compatible client</b></summary>
+
+Point your client's plugin install command at this repository:
+
+```text
+https://github.com/GoogleCloudPlatform/data-analytics-migration-agent
+```
+
+See your agent's documentation for the exact command.
 
 </details>
 
@@ -236,12 +268,13 @@ floating versions from public registries at runtime:
     `pip install --require-hashes -r <requirements.txt>`), and install locally
     built, checksum-verified first-party wheels separately with `--no-deps`.
 -   **Plugin and skill installation (Claude Code, Antigravity, Cursor, Codex,
-    `skills.sh`)**: Avoid floating branch or `npx skills add` installs in
-    locked-down environments. Instead, clone this repository (or an internal
-    mirror) at a specific release tag or full 40-character commit SHA
-    (`git checkout <commit-sha>`) and install the plugin from that local
-    checkout (or an internal marketplace mirror), or copy `skills/` directly
-    into your agent harness's local skills directory without invoking `npx`.
+    `plugins` CLI, `skills.sh`)**: Avoid floating branch, `npx plugins add`, or
+    `npx skills add` installs in locked-down environments. Instead, clone this
+    repository (or an internal mirror) at a specific release tag or full
+    40-character commit SHA (`git checkout <commit-sha>`) and install the plugin
+    from that local checkout (or an internal marketplace mirror), or copy
+    `skills/` directly into your agent harness's local skills directory without
+    invoking `npx`.
 -   **BQMS Validation CLI (`bqms-validation-standalone.zip`)**: Install a pinned
     version, verify its SHA-256 digest before unzipping against a value recorded
     during your own release vetting, and optionally mirror the verified archive

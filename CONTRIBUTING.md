@@ -1,6 +1,6 @@
 # How to Contribute
 
-Thank you for your interest in the Google Cloud Data Analytics Migration Agent.
+Thank you for your interest in the Data Analytics Migration Agent.
 
 ## Contribution policy
 
